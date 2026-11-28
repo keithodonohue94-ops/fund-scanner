@@ -1461,6 +1461,29 @@ def get_political_trades():
         return jsonify({"error": str(exc)}), 500
 
 
+@app.route("/api/political-trades/event-study", methods=["GET"])
+def political_event_study_latest():
+    """GET /api/political-trades/event-study — latest political event-study run (status, progress, results)."""
+    try:
+        import pol_event_study as _es
+        return jsonify(_es.latest())
+    except Exception as exc:
+        logger.error("event study read error: %s", exc)
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/political-trades/event-study/run", methods=["POST"])
+def political_event_study_run():
+    """POST /api/political-trades/event-study/run[?since=2012-01-01] — start the event study in the background
+    (one FMP history call per ticker; ~20-40 min). Poll GET /api/political-trades/event-study."""
+    try:
+        import pol_event_study as _es
+        return jsonify(_es.start(since=request.args.get("since") or "2012-01-01"))
+    except Exception as exc:
+        logger.error("event study start error: %s", exc)
+        return jsonify({"error": str(exc)}), 500
+
+
 @app.route("/api/political-trades/years")
 def get_political_trade_years():
     """GET /api/political-trades/years — distinct years for trade_date and disc_date."""

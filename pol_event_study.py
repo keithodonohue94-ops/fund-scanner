@@ -1,0 +1,450 @@
+"""
+Political-trades event study: does following congressional stock disclosures make money, and over what horizon?
+
+Design (agreed Nov 2026):
+  * Entry on the DISCLOSURE date — the first close strictly after disc_date (the first price a follower could get).
+    The same trades are also measured from the TRADE date; the gap between the two shows how much edge leaks out
+    during the reporting lag.
+  * Returns are measured relative to the stock's SPDR sector ETF (XLK, XLV, ...) over exactly the same days, and
+    also relative to SPY. A sector-relative edge is what's left after the sector's own move.
+  * Return paths at fixed trading-day horizons: 1w (5), 1m (21), 3m (63), 6m (126), 9m (189), 12m (252). The horizon
+    set is fixed in advance and every horizon is reported, so nothing is picked after seeing the data.
+  * One event = one (ticker, side, disclosure date): ten members disclosing NVDA buys on the same day is one bet,
+    not ten. Events average with equal weight.
+  * Calendar-time portfolios fix the overlap problem of long windows: each month, hold every ticker with a buy
+    disclosure in the previous H months (equal weight, each ticker once), and measure that portfolio's monthly return
+    minus each holding's sector ETF. One honest monthly series per holding period (1, 3, 6, 12 months).
+  * Sub-groups mirror Osprey's political signals: buys >= $50K (the Radar's base signal), clusters (another member
+    disclosed the same side in the prior 30 days), repeat buyers, Senate vs House, disclosure lag, large buys.
+
+Known limits (reported in the payload):
+  * Spouse / managed-account trades can't be split out: the stored disclosures carry no owner field.
+  * Price returns (no dividends) for both stock and benchmark, so the comparison is like for like.
+  * Tickers FMP has no history for (often delisted or acquired) are dropped and counted — a survivorship bias.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import re
+import threading
+import time
+from datetime import date, datetime, timedelta
+
+log = logging.getLogger("pol_event_study")
+
+HORIZONS = {"1w": 5, "1m": 21, "3m": 63, "6m": 126, "9m": 189, "12m": 252}
+CT_HOLD_MONTHS = (1, 3, 6, 12)
+CT_MIN_HOLDINGS = 5          # calendar-time months with fewer holdings are skipped (too noisy to count)
+SECTOR_ETF = {"Technology": "XLK", "Energy": "XLE", "Financial Services": "XLF", "Industrials": "XLI",
+              "Healthcare": "XLV", "Consumer Cyclical": "XLY", "Consumer Defensive": "XLP", "Utilities": "XLU",
+              "Basic Materials": "XLB", "Real Estate": "XLRE", "Communication Services": "XLC"}
+CLUSTER_DAYS = 30
+SIGNAL_MIN = 50_000          # the Radar's political base signal: a buy of at least $50K (range midpoint)
+LARGE_MIN = 250_000
+
+STATE: dict = {"running": False}
+_lock = threading.Lock()
+
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+def amt_mid(s) -> float:
+    n = re.findall(r"\d+", (s or "").replace(",", ""))
+    return 0.0 if not n else float(n[0]) if len(n) < 2 else (float(n[0]) + float(n[-1])) / 2
+
+
+def side_of(t: str) -> str | None:
+    t = (t or "").lower()
+    return "buy" if ("purchase" in t or t == "buy") else "sell" if "sale" in t else None
+
+
+def _d(s):
+    try:
+        return date.fromisoformat((s or "")[:10])
+    except ValueError:
+        return None
+
+
+def _stats(xs: list) -> dict:
+    xs = [x for x in xs if x is not None]
+    n = len(xs)
+    if not n:
+        return {"n": 0}
+    m = sum(xs) / n
+    srt = sorted(xs)
+    med = srt[n // 2] if n % 2 else (srt[n // 2 - 1] + srt[n // 2]) / 2
+    sd = math.sqrt(sum((x - m) ** 2 for x in xs) / (n - 1)) if n > 1 else None
+    return {"n": n, "mean": round(m, 2), "median": round(med, 2), "hit": round(100 * sum(1 for x in xs if x > 0) / n, 1),
+            "t": round(m / (sd / math.sqrt(n)), 2) if sd else None}
+
+
+# ── events ────────────────────────────────────────────────────────────────────
+def build_events(trades: list) -> list:
+    """Cleaned API rows -> events {ticker, side, disc_date, trade_date (earliest), members, chambers, amount (max mid),
+    total, lag, sector, cluster, repeat}. cluster/repeat only look BACK (disclosures on or before this one)."""
+    ev: dict = {}
+    for t in trades:
+        side, tk, dd = side_of(t.get("type")), (t.get("ticker") or "").upper().strip(), (t.get("disc_date") or "")[:10]
+        if not side or not tk or not _d(dd) or not re.fullmatch(r"[A-Z][A-Z0-9.\-]{0,6}", tk):
+            continue
+        k = (tk, side, dd)
+        e = ev.setdefault(k, {"ticker": tk, "side": side, "disc_date": dd, "trade_date": None, "members": set(),
+                              "chambers": set(), "amount": 0.0, "total": 0.0, "sector": t.get("sector") or ""})
+        who = t.get("member_id") or t.get("name") or "?"
+        e["members"].add(who)
+        e["chambers"].add(t.get("chamber") or "")
+        a = amt_mid(t.get("amount"))
+        e["amount"] = max(e["amount"], a)
+        e["total"] += a
+        td = (t.get("trade_date") or "")[:10]
+        if _d(td) and (e["trade_date"] is None or td < e["trade_date"]):
+            e["trade_date"] = td
+        if not e["sector"] and t.get("sector"):
+            e["sector"] = t["sector"]
+    out = sorted(ev.values(), key=lambda e: (e["ticker"], e["side"], e["disc_date"]))
+    # look-back flags, per (ticker, side)
+    hist: dict = {}
+    for e in out:
+        h = hist.setdefault((e["ticker"], e["side"]), [])
+        d0 = _d(e["disc_date"])
+        recent = [p for p in h if (d0 - _d(p["disc_date"])).days <= CLUSTER_DAYS]
+        others = set().union(*(p["members"] for p in recent)) if recent else set()
+        e["cluster"] = len(e["members"]) >= 2 or bool(others - e["members"])
+        e["repeat"] = bool(others & e["members"])
+        lag = (_d(e["disc_date"]) - _d(e["trade_date"])).days if e["trade_date"] else None
+        e["lag"] = lag if lag is not None and lag >= 0 else None
+        h.append(e)
+    for e in out:
+        e["n_members"] = len(e["members"])
+        e["chamber"] = "Senate" if "Senate" in e["chambers"] else "House"
+        e.pop("members"); e.pop("chambers")
+    return out
+
+
+# ── returns ───────────────────────────────────────────────────────────────────
+def _first_after(dates: list, d: str, inclusive: bool):
+    """Index of the first trading date after d (or on d when inclusive), by bisection."""
+    lo, hi = 0, len(dates)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if dates[mid] < d or (not inclusive and dates[mid] == d):
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo if lo < len(dates) else None
+
+
+def _on_or_before(closes: dict, dates: list, d: str):
+    i = _first_after(dates, d, inclusive=False)
+    j = (len(dates) if i is None else i) - 1
+    return closes[dates[j]] if j >= 0 else None
+
+
+def event_returns(e: dict, closes: dict, bench: dict) -> dict:
+    """bench: {sym: (closes, sorted dates)}. Adds e['ret'] = {entry: {horizon: {raw, vs_sector, vs_spy}}} for
+    entry in ('disc', 'trade') — disc = first close AFTER the disclosure date, trade = first close on/after the trade
+    date. Benchmark closes are taken on the same dates (on or before, for holidays that differ)."""
+    dates = sorted(closes)
+    etf = SECTOR_ETF.get(e.get("sector") or "")
+    e["etf"] = etf
+    res = {}
+    for entry, d, incl in (("disc", e["disc_date"], False), ("trade", e.get("trade_date"), True)):
+        if not d:
+            continue
+        i0 = _first_after(dates, d, inclusive=incl)
+        if i0 is None:
+            continue
+        p0, d0 = closes[dates[i0]], dates[i0]
+        res[entry] = {}
+        for h, n in HORIZONS.items():
+            if i0 + n >= len(dates):
+                continue
+            d1 = dates[i0 + n]
+            raw = (closes[d1] / p0 - 1) * 100
+            row = {"raw": round(raw, 3)}
+            for key, sym in (("vs_sector", etf or "SPY"), ("vs_spy", "SPY")):
+                bc = bench.get(sym)
+                if bc:
+                    b0, b1 = _on_or_before(bc[0], bc[1], d0), _on_or_before(bc[0], bc[1], d1)
+                    if b0 and b1:
+                        row[key] = round(raw - (b1 / b0 - 1) * 100, 3)
+            res[entry][h] = row
+    e["ret"] = res
+    return e
+
+
+def month_end_closes(closes: dict) -> dict:
+    out = {}
+    for d in sorted(closes):
+        out[d[:7]] = closes[d]
+    return out
+
+
+def _next_bday(d: str) -> str:
+    x = date.fromisoformat(d[:10]) + timedelta(days=1)
+    while x.weekday() >= 5:
+        x += timedelta(days=1)
+    return x.isoformat()
+
+
+def _ym_add(ym: str, k: int) -> str:
+    y, m = int(ym[:4]), int(ym[5:7]) - 1 + k
+    return f"{y + m // 12:04d}-{m % 12 + 1:02d}"
+
+
+def calendar_time(events: list, monthly: dict, side: str = "buy", flt=None) -> dict:
+    """monthly: {sym: {YYYY-MM: month-end close}} for tickers, sector ETFs and SPY.
+    For hold H: in month m, hold each ticker with a `side` disclosure in months m-H .. m-1 (buy at the close of the
+    disclosure month, so the position starts the month after). Equal weight, each ticker once."""
+    evs = [e for e in events if e["side"] == side and (flt is None or flt(e)) and e["ticker"] in monthly]
+    by_month: dict = {}
+    for e in evs:
+        # bucket by the month of the first trading day AFTER disclosure: a disclosure on the month's last trading
+        # day (or the weekend after it) must not get that month-end close (one-day look-ahead)
+        by_month.setdefault(_next_bday(e["disc_date"])[:7], {})[e["ticker"]] = e.get("etf") or "SPY"
+    if not by_month:
+        return {}
+    first, last = min(by_month), max(max(v) for v in monthly.values() if v) if monthly else None
+    out = {}
+    for H in CT_HOLD_MONTHS:
+        series = []
+        m = _ym_add(first, 1)
+        while last and m <= last:
+            hold: dict = {}
+            for k in range(1, H + 1):
+                hold.update(by_month.get(_ym_add(m, -k), {}))
+            prev = _ym_add(m, -1)
+            ex_s, ex_spy = [], []
+            for tk, etf in hold.items():
+                c, b, s = monthly.get(tk, {}), monthly.get(etf, {}), monthly.get("SPY", {})
+                if c.get(m) and c.get(prev):
+                    r = c[m] / c[prev] - 1
+                    if b.get(m) and b.get(prev):
+                        ex_s.append(r - (b[m] / b[prev] - 1))
+                    if s.get(m) and s.get(prev):
+                        ex_spy.append(r - (s[m] / s[prev] - 1))
+            if len(ex_s) >= CT_MIN_HOLDINGS:
+                series.append({"m": m, "n": len(ex_s), "vs_sector": sum(ex_s) / len(ex_s) * 100,
+                               "vs_spy": (sum(ex_spy) / len(ex_spy) * 100) if ex_spy else None})
+            m = _ym_add(m, 1)
+        if not series:
+            continue
+        st = _stats([x["vs_sector"] for x in series])
+        sp = _stats([x["vs_spy"] for x in series])
+        cum = 1.0
+        for x in series:
+            cum *= 1 + x["vs_sector"] / 100
+        out[f"{H}m"] = {"months": len(series), "avg_holdings": round(sum(x["n"] for x in series) / len(series), 1),
+                        "monthly_vs_sector": st, "annualised_vs_sector": round(st["mean"] * 12, 2) if st.get("n") else None,
+                        "monthly_vs_spy": sp, "cumulative_vs_sector": round((cum - 1) * 100, 1),
+                        "first": series[0]["m"], "last": series[-1]["m"]}
+    return out
+
+
+GROUPS = {
+    "all buys":                lambda e: e["side"] == "buy",
+    "buys >= $50K":            lambda e: e["side"] == "buy" and e["amount"] >= SIGNAL_MIN,
+    "buys >= $250K":           lambda e: e["side"] == "buy" and e["amount"] >= LARGE_MIN,
+    "buys, cluster":           lambda e: e["side"] == "buy" and e["cluster"],
+    "buys, repeat buyer":      lambda e: e["side"] == "buy" and e["repeat"],
+    "buys, Senate":            lambda e: e["side"] == "buy" and e["chamber"] == "Senate",
+    "buys, House":             lambda e: e["side"] == "buy" and e["chamber"] == "House",
+    "buys, disclosed <=15d":   lambda e: e["side"] == "buy" and e["lag"] is not None and e["lag"] <= 15,
+    "buys, disclosed >30d":    lambda e: e["side"] == "buy" and e["lag"] is not None and e["lag"] > 30,
+    "all sells":               lambda e: e["side"] == "sell",
+}
+
+
+def summarise(events: list) -> dict:
+    """Per group and horizon: stats of excess return vs sector (disclosure entry), vs SPY, and vs sector from the
+    trade date (edge before disclosure). For sells, a NEGATIVE excess means the sale was well timed."""
+    out = {}
+    for name, f in GROUPS.items():
+        g = [e for e in events if f(e) and e.get("ret")]
+        row = {"events": len(g)}
+        for h in HORIZONS:
+            row[h] = {
+                "vs_sector": _stats([e["ret"].get("disc", {}).get(h, {}).get("vs_sector") for e in g]),
+                "vs_spy": _stats([e["ret"].get("disc", {}).get(h, {}).get("vs_spy") for e in g]),
+                "trade_entry_vs_sector": _stats([e["ret"].get("trade", {}).get(h, {}).get("vs_sector") for e in g]),
+            }
+        out[name] = row
+    return out
+
+
+def by_year(events: list, horizon: str = "6m") -> dict:
+    """Stability: all-buys excess vs sector at one horizon, by disclosure year."""
+    out = {}
+    for y in sorted({e["disc_date"][:4] for e in events}):
+        xs = [e["ret"].get("disc", {}).get(horizon, {}).get("vs_sector") for e in events
+              if e["side"] == "buy" and e["disc_date"].startswith(y) and e.get("ret")]
+        out[y] = _stats(xs)
+    return out
+
+
+# ── the job ───────────────────────────────────────────────────────────────────
+def run_study(trades: list, fetch_closes, progress=None, since: str = "2012-01-01") -> dict:
+    """trades: cleaned API rows. fetch_closes(symbol, start) -> {date: close}. Fetches one ticker at a time and keeps
+    only month-end closes, so memory stays small."""
+    events = [e for e in build_events(trades) if e["disc_date"] >= since]
+    syms = ["SPY", *sorted(set(SECTOR_ETF.values()))]
+    bench, monthly = {}, {}
+    for s in syms:
+        c = fetch_closes(s, since)
+        if c:
+            bench[s] = (c, sorted(c))
+            monthly[s] = month_end_closes(c)
+    if "SPY" not in bench:
+        raise RuntimeError("no SPY history — check the FMP key")
+    by_t: dict = {}
+    for e in events:
+        by_t.setdefault(e["ticker"], []).append(e)
+    missing = []
+    for i, (tk, evs) in enumerate(sorted(by_t.items())):
+        if progress and i % 25 == 0:
+            progress(i, len(by_t))
+        start = (min(_d(e.get("trade_date") or e["disc_date"]) or _d(e["disc_date"]) for e in evs)
+                 - timedelta(days=10)).isoformat()
+        try:
+            c = fetch_closes(tk, start)
+        except Exception as ex:
+            log.warning("event study %s: %s", tk, ex)
+            c = {}
+        if not c:
+            missing.append(tk)
+            continue
+        for e in evs:
+            event_returns(e, c, bench)
+        monthly[tk] = month_end_closes(c)
+    priced = [e for e in events if e.get("ret")]
+    return {
+        "as_of": date.today().isoformat(),
+        "method": {
+            "entry": "first close after the disclosure date (also shown from the trade date)",
+            "benchmark": "SPDR sector ETF by the stock's sector (SPY when unknown); also vs SPY",
+            "horizons_trading_days": HORIZONS, "event": "one per ticker, side and disclosure date",
+            "calendar_time": f"monthly, equal-weight, months with >= {CT_MIN_HOLDINGS} holdings",
+            "returns": "price returns (no dividends) for stock and benchmark",
+        },
+        "coverage": {"trades": len(trades), "events": len(events), "events_priced": len(priced),
+                     "tickers": len(by_t), "tickers_missing_history": len(missing),
+                     "missing_sample": missing[:40], "since": since},
+        "caveats": [
+            "Spouse and managed-account trades can't be separated: the stored disclosures carry no owner field.",
+            "Tickers without price history (often delisted or acquired) are dropped — survivorship bias.",
+            "Events overlap in time: the t-stats per horizon overstate confidence; trust the calendar-time results.",
+            "Many cells are tested (groups x horizons x benchmarks): judge on the pre-set primary test below; "
+            "a lone significant cell elsewhere is likely noise.",
+            "Calendar-time: a holding that stops trading mid-hold drops out, so its final loss is not booked; "
+            "a ticker symbol later reused by another company can pick up the wrong price history.",
+            "Benchmarks adjust for sector only (no size or momentum adjustment).",
+        ],
+        "primary": {"group": "buys >= $50K", "method": "calendar_time", "hold": "6m", "vs": "sector",
+                    "why": "set before the first run so the January review judges one pre-chosen test"},
+        "summary": summarise(priced),
+        "calendar_time": {
+            "all buys": calendar_time(priced, monthly, "buy"),
+            "buys >= $50K": calendar_time(priced, monthly, "buy", lambda e: e["amount"] >= SIGNAL_MIN),
+            "buys, cluster": calendar_time(priced, monthly, "buy", lambda e: e["cluster"]),
+            "all sells": calendar_time(priced, monthly, "sell"),
+        },
+        "by_year_6m": by_year(priced, "6m"),
+    }
+
+
+# ── storage + background run (fund-scanner) ──────────────────────────────────
+def _engine():
+    import db as _db
+    return _db._engine
+
+
+def ensure_table():
+    from sqlalchemy import text
+    eng = _engine()
+    pk = "SERIAL PRIMARY KEY" if eng.dialect.name == "postgresql" else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    with eng.begin() as c:
+        c.execute(text(f"""CREATE TABLE IF NOT EXISTS event_study_runs (id {pk}, study TEXT, started_at TEXT,
+                           finished_at TEXT, status TEXT, progress TEXT, error TEXT, payload TEXT)"""))
+
+
+def _update(run_id: int, **kw):
+    from sqlalchemy import text
+    sets = ", ".join(f"{k} = :{k}" for k in kw)
+    with _engine().begin() as c:
+        c.execute(text(f"UPDATE event_study_runs SET {sets} WHERE id = :id"), {**kw, "id": run_id})
+
+
+def start(since: str = "2012-01-01") -> dict:
+    """Kick off the study in a background thread; returns the run id. One at a time per process."""
+    from sqlalchemy import text
+    if not _lock.acquire(blocking=False):
+        return {"status": "already running", **STATE}
+    try:
+        ensure_table()
+        with _engine().begin() as c:
+            r = c.execute(text("""INSERT INTO event_study_runs (study, started_at, status, progress)
+                                  VALUES ('political', :t, 'running', '0') RETURNING id"""),
+                          {"t": datetime.utcnow().isoformat()})
+            run_id = r.scalar()
+    except Exception:
+        _lock.release()
+        raise
+    STATE.update(running=True, run_id=run_id, done=0, total=None)
+
+    def work():
+        try:
+            import db as _db
+            import legislators as _leg
+            from scanner import _fmp_get, FMP_STABLE
+            rows = _leg.clean_rows(_db.get_political_trades(limit=500000))
+
+            def fetch(sym, start_d):
+                time.sleep(0.15)                     # pace FMP like the other batch jobs (avoid 429 -> "missing history")
+                data = _fmp_get(f"{FMP_STABLE}/historical-price-eod/full",
+                                {"symbol": sym, "from": start_d, "to": date.today().isoformat()}) or []
+                if isinstance(data, dict):
+                    data = data.get("historical") or data.get("data") or []
+                out = {}
+                for h in data:
+                    c = h.get("close")                   # price return only, never mixed with adjusted (total-return) closes
+                    if h.get("date") and c:
+                        out[h["date"][:10]] = float(c)
+                return out
+
+            def prog(i, n):
+                STATE.update(done=i, total=n)
+                _update(run_id, progress=f"{i}/{n} tickers")
+
+            payload = run_study(rows, fetch, prog, since=since)
+            _update(run_id, status="ok", finished_at=datetime.utcnow().isoformat(), progress="done",
+                    payload=json.dumps(payload))
+        except Exception as e:
+            log.exception("political event study failed")
+            _update(run_id, status="error", finished_at=datetime.utcnow().isoformat(), error=f"{type(e).__name__}: {e}")
+        finally:
+            STATE.update(running=False)
+            _lock.release()
+
+    threading.Thread(target=work, daemon=True, name="pol-event-study").start()
+    return {"status": "started", "run_id": run_id}
+
+
+def latest() -> dict:
+    from sqlalchemy import text
+    ensure_table()
+    with _engine().begin() as c:
+        rows = c.execute(text("""SELECT id, started_at, finished_at, status, progress, error, payload
+                                 FROM event_study_runs WHERE study = 'political' ORDER BY id DESC LIMIT 1""")).mappings().all()
+    if not rows:
+        return {"status": "never run"}
+    r = dict(rows[0])
+    # a Render restart mid-run leaves the row 'running' forever: report it as an error after 2h
+    if r.get("status") == "running" and not STATE.get("running"):
+        try:
+            if datetime.utcnow() - datetime.fromisoformat(r["started_at"]) > timedelta(hours=2):
+                r["status"], r["error"] = "error", "stale: run did not finish (service restarted?) - start it again"
+        except Exception:
+            pass
+    r["payload"] = json.loads(r["payload"]) if r.get("payload") else None
+    return r
