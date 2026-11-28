@@ -29,6 +29,7 @@ import logging
 import math
 import re
 import threading
+import time
 from datetime import date, datetime, timedelta
 
 log = logging.getLogger("pol_event_study")
@@ -180,6 +181,13 @@ def month_end_closes(closes: dict) -> dict:
     return out
 
 
+def _next_bday(d: str) -> str:
+    x = date.fromisoformat(d[:10]) + timedelta(days=1)
+    while x.weekday() >= 5:
+        x += timedelta(days=1)
+    return x.isoformat()
+
+
 def _ym_add(ym: str, k: int) -> str:
     y, m = int(ym[:4]), int(ym[5:7]) - 1 + k
     return f"{y + m // 12:04d}-{m % 12 + 1:02d}"
@@ -192,7 +200,9 @@ def calendar_time(events: list, monthly: dict, side: str = "buy", flt=None) -> d
     evs = [e for e in events if e["side"] == side and (flt is None or flt(e)) and e["ticker"] in monthly]
     by_month: dict = {}
     for e in evs:
-        by_month.setdefault(e["disc_date"][:7], {})[e["ticker"]] = e.get("etf") or "SPY"
+        # bucket by the month of the first trading day AFTER disclosure: a disclosure on the month's last trading
+        # day (or the weekend after it) must not get that month-end close (one-day look-ahead)
+        by_month.setdefault(_next_bday(e["disc_date"])[:7], {})[e["ticker"]] = e.get("etf") or "SPY"
     if not by_month:
         return {}
     first, last = min(by_month), max(max(v) for v in monthly.values() if v) if monthly else None
@@ -324,7 +334,14 @@ def run_study(trades: list, fetch_closes, progress=None, since: str = "2012-01-0
             "Spouse and managed-account trades can't be separated: the stored disclosures carry no owner field.",
             "Tickers without price history (often delisted or acquired) are dropped — survivorship bias.",
             "Events overlap in time: the t-stats per horizon overstate confidence; trust the calendar-time results.",
+            "Many cells are tested (groups x horizons x benchmarks): judge on the pre-set primary test below; "
+            "a lone significant cell elsewhere is likely noise.",
+            "Calendar-time: a holding that stops trading mid-hold drops out, so its final loss is not booked; "
+            "a ticker symbol later reused by another company can pick up the wrong price history.",
+            "Benchmarks adjust for sector only (no size or momentum adjustment).",
         ],
+        "primary": {"group": "buys >= $50K", "method": "calendar_time", "hold": "6m", "vs": "sector",
+                    "why": "set before the first run so the January review judges one pre-chosen test"},
         "summary": summarise(priced),
         "calendar_time": {
             "all buys": calendar_time(priced, monthly, "buy"),
@@ -383,13 +400,14 @@ def start(since: str = "2012-01-01") -> dict:
             rows = _leg.clean_rows(_db.get_political_trades(limit=500000))
 
             def fetch(sym, start_d):
+                time.sleep(0.15)                     # pace FMP like the other batch jobs (avoid 429 -> "missing history")
                 data = _fmp_get(f"{FMP_STABLE}/historical-price-eod/full",
                                 {"symbol": sym, "from": start_d, "to": date.today().isoformat()}) or []
                 if isinstance(data, dict):
                     data = data.get("historical") or data.get("data") or []
                 out = {}
                 for h in data:
-                    c = h.get("adjClose") or h.get("close")
+                    c = h.get("close")                   # price return only, never mixed with adjusted (total-return) closes
                     if h.get("date") and c:
                         out[h["date"][:10]] = float(c)
                 return out
@@ -421,5 +439,12 @@ def latest() -> dict:
     if not rows:
         return {"status": "never run"}
     r = dict(rows[0])
+    # a Render restart mid-run leaves the row 'running' forever: report it as an error after 2h
+    if r.get("status") == "running" and not STATE.get("running"):
+        try:
+            if datetime.utcnow() - datetime.fromisoformat(r["started_at"]) > timedelta(hours=2):
+                r["status"], r["error"] = "error", "stale: run did not finish (service restarted?) - start it again"
+        except Exception:
+            pass
     r["payload"] = json.loads(r["payload"]) if r.get("payload") else None
     return r
