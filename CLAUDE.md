@@ -1,0 +1,27 @@
+# fund-scanner — agent notes
+
+> **Read the charter first:** `OSPREY_GOALS.md` in keithodonohue94-ops/insider-scanner. It sets the goals and standing
+> rules for all three Osprey services and wins over anything here. The full system map (services, tabs, Radar, Brief,
+> archive) is insider-scanner's `CLAUDE.md`. The backlog lives in insider-scanner GitHub issues.
+
+## What this service is
+Flask app (`app.py`) on Render as **fund-scanner**, custom domain `api.ospreysignals.com` (behind Cloudflare).
+Note: osprey.html calls it on `https://fund-scanner.onrender.com` directly, so browser traffic bypasses the CDN
+(except the political leaderboard, which the page calls on api.ospreysignals.com).
+Serves fundamentals, earnings, political trades, options skew (`wing.py`), technicals and IV history from the shared
+Postgres DB (osprey-db). `db.py` holds the models and the idempotent `ALTER TABLE … ADD COLUMN IF NOT EXISTS` startup
+migrations.
+
+## Scheduled jobs (APScheduler, America/New_York) — merging to main redeploys and kills a running job
+- `eod` 16:20 Mon–Fri: `_eod_job` persists the day's scans, then purges the Cloudflare cache (`CF_API_TOKEN` env var).
+  `POST /api/eod-run` starts it by hand; `GET /api/eod-status` shows progress. insider-scanner's watchdog
+  (16:50 / 19:00 ET) kicks `/api/eod-run` if no fundamentals were saved today.
+- `calendar` Sunday 18:00: earnings calendar refresh.
+
+## Rules that bite here
+- Every `/api/` route needs the Osprey login token except `PUBLIC_PATHS` (`tests/auth_routes_test.py` enforces it).
+- Options-skew rules must match `tests/wing_reference_worker.js` in insider-scanner (`tests/wing_parity.py` there).
+- Secrets (FMP, Tradier `TRADIER_API_KEY`, `CF_API_TOKEN`, DB URL) live in env vars only.
+
+## Tests
+Run each file directly, e.g. `python tests/auth_routes_test.py` (all of `tests/*.py`).
