@@ -6,7 +6,8 @@
 
 ## What this service is
 Flask app (`app.py`) on Render as **fund-scanner**, custom domain `api.ospreysignals.com` (behind Cloudflare).
-Note: osprey.html calls it on `https://fund-scanner.onrender.com` directly, so browser traffic bypasses the CDN.
+Note: osprey.html calls it on `https://fund-scanner.onrender.com` directly, so browser traffic bypasses the CDN
+(except the political leaderboard, which the page calls on api.ospreysignals.com).
 Serves fundamentals, earnings, political trades, options skew (`wing.py`), technicals and IV history from the shared
 Postgres DB (osprey-db). `db.py` holds the models and the idempotent `ALTER TABLE … ADD COLUMN IF NOT EXISTS` startup
 migrations.
