@@ -6,7 +6,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import app as A  # noqa: E402
 
 A._scheduler.shutdown(wait=False)
-assert A.PUBLIC_PATHS == {"/api/health", "/api/ticker-sectors"}, A.PUBLIC_PATHS
+assert A.PUBLIC_PATHS == {"/api/health", "/api/ticker-sectors", "/api/version"}, A.PUBLIC_PATHS
 
 c = A.app.test_client()
 checked = 0
@@ -29,4 +29,9 @@ assert c.get("/api/__no_such_route__").status_code == 401
 assert c.get("/api/health").status_code == 200
 assert c.get("/api/ticker-sectors").status_code != 401
 assert c.get("/api/political-trades/clear", headers=ok).status_code == 405
+# /api/version is public, returns only the deploy fields, and is never cached
+os.environ["RENDER_GIT_COMMIT"] = "abc123"
+r = c.get("/api/version")
+assert r.status_code == 200 and r.headers["Cache-Control"] == "no-store", (r.status_code, r.headers)
+assert set(r.get_json()) == {"service", "commit", "started_at"} and r.get_json()["commit"] == "abc123", r.get_json()
 print(f"ok: {checked} route/method pairs require the token")

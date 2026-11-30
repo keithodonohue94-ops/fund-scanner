@@ -97,7 +97,8 @@ _VALID_TOKEN = _make_token(_OSPREY_PASSWORD)
 # Every /api/ route needs the Osprey login token except these.
 # /api/ticker-sectors: read-only {ticker: sector} map from our own DB (no FMP call);
 # kept open until inst-scanner's server-side callers are confirmed to send the token.
-PUBLIC_PATHS = frozenset({"/api/health", "/api/ticker-sectors"})
+# /api/version: deploy check (commit SHA + process start time only, no data).
+PUBLIC_PATHS = frozenset({"/api/health", "/api/ticker-sectors", "/api/version"})
 
 @app.before_request
 def check_auth():
@@ -968,6 +969,22 @@ def eod_run():
 @app.route("/api/health")
 def health():
     return jsonify({"status": "ok", "timestamp": _now()})
+
+
+# Set once at import: on Render a deploy starts a fresh process, so this is the deploy (or restart) time.
+_STARTED_AT = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+@app.route("/api/version")
+def version():
+    """Public deploy check: which commit is live and when this process started. No other data."""
+    resp = jsonify({
+        "service":    "fund-scanner",
+        "commit":     os.environ.get("RENDER_GIT_COMMIT") or "unknown",   # set by Render on every git deploy
+        "started_at": _STARTED_AT,
+    })
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.route("/api/debug")
