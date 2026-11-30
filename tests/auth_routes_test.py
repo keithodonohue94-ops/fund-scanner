@@ -22,8 +22,11 @@ for rule in A.app.url_map.iter_rules():
         assert r.status_code == 401, f"{m} {path} -> {r.status_code} with a bad token"
         checked += 1
 
-for p in ("/api/political-trades/clear", "/api/political-trades/reset-prices", "/api/political-trades/debug",
-          "/api/political-trades/backfill-historical", "/api/earnings/catchup"):
-    assert c.post(p).status_code == 401 or c.get(p).status_code == 401, p
-assert c.get("/api/political-trades/clear").status_code in (401, 405)
+# positive cases: a valid token passes the check; public paths need none; clear is POST-only
+ok = {"Authorization": f"Bearer {A._VALID_TOKEN}"}
+assert c.get("/api/__no_such_route__", headers=ok).status_code == 404       # past auth, then routing
+assert c.get("/api/__no_such_route__").status_code == 401
+assert c.get("/api/health").status_code == 200
+assert c.get("/api/ticker-sectors").status_code != 401
+assert c.get("/api/political-trades/clear", headers=ok).status_code == 405
 print(f"ok: {checked} route/method pairs require the token")
