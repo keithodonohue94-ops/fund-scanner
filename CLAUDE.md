@@ -23,5 +23,8 @@ migrations.
 - Options-skew rules must match `tests/wing_reference_worker.js` in insider-scanner (`tests/wing_parity.py` there).
 - Secrets (FMP, Tradier `TRADIER_API_KEY`, `CF_API_TOKEN`, DB URL) live in env vars only.
 
+## Deploy check
+`GET /api/version` (public, no-store) returns `{service, commit, started_at}` (`RENDER_GIT_COMMIT`, process start).
+
 ## Tests
 Run each file directly, e.g. `python tests/auth_routes_test.py` (all of `tests/*.py`).
