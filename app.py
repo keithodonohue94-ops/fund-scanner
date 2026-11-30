@@ -94,11 +94,16 @@ def _make_token(password: str) -> str:
 
 _VALID_TOKEN = _make_token(_OSPREY_PASSWORD)
 
+# Every /api/ route needs the Osprey login token except these.
+# /api/ticker-sectors: read-only {ticker: sector} map from our own DB (no FMP call);
+# kept open until inst-scanner's server-side callers are confirmed to send the token.
+PUBLIC_PATHS = frozenset({"/api/health", "/api/ticker-sectors"})
+
 @app.before_request
 def check_auth():
     if request.method == "OPTIONS":
         return None
-    if request.path in ("/api/health", "/api/ticker-sectors", "/api/earnings/catchup", "/api/earnings/backfill-labels", "/api/political-trades/debug", "/api/political-trades/clear", "/api/political-trades/backfill-sectors", "/api/political-trades/backfill-prices", "/api/political-trades/refresh-last-prices", "/api/political-trades/backfill-historical", "/api/political-trades/backfill-forward-prices", "/api/political-trades/reset-prices", "/api/political-trades/backfill-year", "/api/political-trades/years", "/api/political-trades/months"):
+    if request.path in PUBLIC_PATHS:
         return None
     if request.path.startswith("/api/"):
         auth = request.headers.get("Authorization", "")
@@ -1629,7 +1634,7 @@ def reset_trade_prices():
     Nulls out price_at_trade and price_last for all trades of a given ticker so
     the next backfill-prices run re-fetches them from FMP.
     Use when a stored price looks obviously wrong (bad FMP data, etc.).
-    No auth required — admin/debug endpoint.
+    Requires the Osprey login token (admin/debug endpoint).
     """
     ticker = (request.args.get("ticker") or "").upper().strip()
     if not ticker:
@@ -1652,7 +1657,7 @@ def reset_trade_prices():
         return jsonify({"error": str(exc)}), 500
 
 
-@app.route("/api/political-trades/clear")
+@app.route("/api/political-trades/clear", methods=["POST"])
 def clear_political_trades():
     """DELETE blank-name rows from political_trades."""
     try:
