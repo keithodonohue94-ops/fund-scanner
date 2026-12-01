@@ -8,11 +8,14 @@ Job attribution: `with fmp_meter.job("eod"):` labels calls made in that context 
 Starlette's threadpool for sync routes). Plain threads and thread pools don't inherit it (wrap them with `bound()`), so a call from an unlabelled thread is attributed to the single running job, "overlap:a+b" when
 several run at once, or "request" (a live tab / manual route) when none is running.
 
-`get(url, params, ...)` is the metered GET: on HTTP 429 it waits (Retry-After, else 5 s, 15 s, 30 s) and retries up to
-3 times instead of dropping the data.
+`get(url, params, ...)` is the metered GET: on HTTP 429 a background job waits (max of Retry-After and 5/15/30 s, with
+jitter, at most 50 s in all) and retries up to 3 times instead of dropping the data; a live request retries once after
+~2 s so it never stalls a worker.
 """
+import atexit
 import contextvars
 import logging
+import random
 import threading
 import time
 from collections import Counter
@@ -22,7 +25,9 @@ from zoneinfo import ZoneInfo
 
 log = logging.getLogger(__name__)
 _NY = ZoneInfo("America/New_York")
-RETRY_WAITS = (5, 15, 30)
+RETRY_WAITS = (5, 15, 30)            # background jobs: back-off before retries 1..3
+ROUTE_RETRY_WAITS = (2,)             # live requests (label "route:..." / "request"): one short retry, never a long stall
+MAX_TOTAL_WAIT_S = 50                # cap on all back-off for one call, Retry-After included
 
 _lock = threading.Lock()
 _label: contextvars.ContextVar = contextvars.ContextVar("fmp_job", default=None)   # propagates into FastAPI/Starlette threadpool calls
@@ -84,26 +89,31 @@ def set_thread_label(label: str | None):
 
 
 @contextmanager
-def job(label: str):
+def job(label: str, register: bool = True):
+    """Label FMP calls in this context. register=False labels without counting as a running job (fallback)."""
     tok = _label.set(label)
-    with _lock:
-        _active[label] += 1
+    if register:
+        with _lock:
+            _active[label] += 1
     try:
         yield
     finally:
         _label.reset(tok)
-        with _lock:
-            _active[label] -= 1
-            if _active[label] <= 0:
-                del _active[label]
+        if register:
+            with _lock:
+                _active[label] -= 1
+                if _active[label] <= 0:
+                    del _active[label]
 
 
 def bound(fn, label: str | None = None):
     """Wrap fn for a worker thread so its calls carry the submitting thread's job label."""
     lab = label or current_job()
 
+    reg = not (lab == "request" or lab.startswith(("overlap:", "route:")))   # only real jobs count as running
+
     def run(*a, **k):
-        with job(lab):
+        with job(lab, register=reg):
             return fn(*a, **k)
     return run
 
@@ -135,7 +145,7 @@ def record(url: str, status: int | None):
 def get(session_get, url: str, params: dict, **kw):
     """Metered GET with 429 back-off. `session_get` is requests.get (or a session's .get). Returns the last response;
     network errors propagate after being counted."""
-    attempt = 0
+    attempt, waited = 0, 0.0
     while True:
         try:
             r = session_get(url, params=params, **kw)
@@ -148,19 +158,23 @@ def get(session_get, url: str, params: dict, **kw):
                 with _lock:
                     _state["retried_ok"] += 1
             return r
-        if attempt >= len(RETRY_WAITS):
+        label = current_job()
+        waits = ROUTE_RETRY_WAITS if label.startswith("route:") or label == "request" else RETRY_WAITS
+        if attempt >= len(waits) or waited >= MAX_TOTAL_WAIT_S:
             with _lock:
                 _state["gave_up"] += 1
-            log.warning("FMP 429 on %s: gave up after %d retries", _endpoint(url), attempt)
+            log.warning("FMP 429 on %s (job %s): gave up after %d retries", _endpoint(url), label, attempt)
             return r
-        wait = RETRY_WAITS[attempt]
+        wait = waits[attempt]
         try:
-            wait = max(wait, min(int(r.headers.get("Retry-After", 0)), 60))
+            wait = max(wait, int(r.headers.get("Retry-After", 0)))
         except (TypeError, ValueError):
             pass
-        log.warning("FMP 429 on %s (job %s): waiting %ds, retry %d/%d", _endpoint(url), current_job(), wait,
-                    attempt + 1, len(RETRY_WAITS))
+        wait = min(wait * random.uniform(1.0, 1.25), MAX_TOTAL_WAIT_S - waited)   # jitter: threads don't retry in step
+        log.warning("FMP 429 on %s (job %s): waiting %.0fs, retry %d/%d", _endpoint(url), label, wait,
+                    attempt + 1, len(waits))
         time.sleep(wait)
+        waited += wait
         attempt += 1
 
 
@@ -169,5 +183,26 @@ def snapshot() -> dict:
         _roll(_today())
         today = _summary(_state)
         running = sorted(_active)
+        minutes = dict(sorted(_state["minutes"].items())[-120:])
     return {"today": today, "previous_days": list(reversed(_history)), "running_jobs": running,
+            "recent_minutes": minutes,      # HH:MM (New York) -> calls: sum both apps per minute vs the shared 750/min
             "note": "in memory since the last restart; New York dates"}
+
+
+def roll():
+    """Close the day if the date has changed (logs yesterday's total). Cheap; call from an hourly job."""
+    with _lock:
+        _roll(_today())
+
+
+def log_running_total(reason: str):
+    """Log today's running total (end of a big job, process exit) so a restart doesn't lose the measurement."""
+    with _lock:
+        s = _summary(_state)
+    if s["total"]:
+        log.info("FMP calls %s so far (%s): total %d, 429 %d (retried ok %d, gave up %d), peak %d/min at %s, by job %s",
+                 s["day"], reason, s["total"], s["http_429"], s["retried_ok"], s["gave_up_after_429"],
+                 s["peak_per_minute"], s["peak_minute"], s["by_job"])
+
+
+atexit.register(log_running_total, "process exit")

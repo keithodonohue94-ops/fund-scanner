@@ -7,6 +7,7 @@ import fmp_meter as M  # noqa: E402
 
 sleeps = []
 M.time.sleep = lambda s: sleeps.append(s)
+M.random.uniform = lambda a, b: 1.0          # no jitter in tests
 U = "https://financialmodelingprep.com/stable/"
 
 
@@ -47,10 +48,22 @@ with M.job("eod"):
     assert M.get(fake([429] * 4), U + "quote", {}).status_code == 429
 assert sleeps == [5, 15, 30] and M.snapshot()["today"]["gave_up_after_429"] == 1
 
-# Retry-After honoured (capped at 60 s)
+# Retry-After honoured; all back-off for one call capped at 50 s
 sleeps.clear()
-M.get(lambda url, params=None, **kw: R(429, {"Retry-After": "40"}) if not sleeps else R(200), U + "quote", {})
+with M.job("eod"):
+    M.get(lambda url, params=None, **kw: R(429, {"Retry-After": "40"}) if not sleeps else R(200), U + "quote", {})
 assert sleeps == [40], sleeps
+sleeps.clear()
+with M.job("eod"):
+    assert M.get(lambda url, params=None, **kw: R(429, {"Retry-After": "45"}), U + "quote", {}).status_code == 429
+assert sleeps == [45, 5] and sum(sleeps) <= M.MAX_TOTAL_WAIT_S, sleeps
+
+# a live request retries once after ~2 s, never stalls
+sleeps.clear()
+M.set_thread_label("route:/api/earnings")
+assert M.get(fake([429, 429]), U + "earnings", {}).status_code == 429
+assert sleeps == [2], sleeps
+M.set_thread_label(None)
 
 # network error is counted and re-raised
 try:
@@ -72,6 +85,12 @@ with M.job("calendar"):
         t = threading.Thread(target=lambda: out.__setitem__("c", b2()))
         t.start(); t.join()
 assert out == {"a": "calendar", "b": "overlap:calendar+live_scan", "c": "live_scan"}, out
+seen = []
+b3 = M.bound(lambda: seen.append(M.snapshot()["running_jobs"]), "route:/api/x")
+b3()
+assert seen == [[]], seen                     # route/request labels don't count as running jobs
+snap = M.snapshot()
+assert isinstance(snap["recent_minutes"], dict) and sum(snap["recent_minutes"].values()) >= 1
 assert M.snapshot()["running_jobs"] == [] and M.current_job() == "request"
 
 # daily roll-over: yesterday's summary kept, today restarts at 0

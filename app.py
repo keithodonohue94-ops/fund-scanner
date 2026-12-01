@@ -967,6 +967,8 @@ def _eod_job_run():
         _eod_stage(None)
         _EOD_STATE.update(running=False, finished=_now(), stage=None,
                           duration_s=round(time.monotonic() - _EOD_STATE["_t0"], 1))
+        logger.info("EOD finished in %.0fs; stages %s", _EOD_STATE["duration_s"], _EOD_STATE["stage_secs"])
+        fmp_meter.log_running_total("end of EOD")
         _eod_lock.release()
 
 
@@ -1019,7 +1021,7 @@ def eod_status():
 @app.route("/api/eod-run", methods=["POST"])
 def eod_run():
     if _EOD_STATE["running"]:
-        return jsonify({"status": "already running", **_EOD_STATE})
+        return jsonify({"status": "already running", **{k: v for k, v in _EOD_STATE.items() if not k.startswith("_")}})
     threading.Thread(target=fmp_meter.bound(_eod_job, "eod"), daemon=True).start()
     return jsonify({"status": "started"})
 
@@ -1182,7 +1184,7 @@ def get_price_targets():
 
     results = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
-        for sym, data in pool.map(lambda t: _fetch_pt(t), tickers):
+        for sym, data in pool.map(fmp_meter.bound(lambda t: _fetch_pt(t)), tickers):
             results[sym] = data
 
     return jsonify({"results": results})
@@ -1282,7 +1284,7 @@ def get_earnings():
             return sym, rows
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
-            for sym, rows in pool.map(_live_fetch, missing):
+            for sym, rows in pool.map(fmp_meter.bound(_live_fetch), missing):
                 results[sym] = rows if rows else []
 
     # 3. For tickers that have DB data, patch in the most recent upcoming quarter
@@ -1295,7 +1297,7 @@ def get_earnings():
     tickers_with_db = [t for t in tickers if t not in missing and results.get(t)]
     if tickers_with_db and len(tickers) <= EARN_LIVE_MAX:
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
-            for sym, upcoming_rows in pool.map(_patch_upcoming, tickers_with_db):
+            for sym, upcoming_rows in pool.map(fmp_meter.bound(_patch_upcoming), tickers_with_db):
                 if upcoming_rows:
                     existing = results.get(sym, [])
                     # Remove any stale upcoming rows already in DB result, prepend fresh ones
