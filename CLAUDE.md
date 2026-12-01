@@ -20,6 +20,8 @@ migrations.
 
 ## Rules that bite here
 - Every `/api/` route needs the Osprey login token except `PUBLIC_PATHS` (`tests/auth_routes_test.py` enforces it).
+- Read-only agent key (`AGENT_READ_KEY`, insider-scanner #33): GET only on `AGENT_READ_PATHS`; anything else with it -> 403.
+  How agents use it: insider-scanner `CLAUDE.md` → "How agents read results".
 - Options-skew rules must match `tests/wing_reference_worker.js` in insider-scanner (`tests/wing_parity.py` there).
 - Secrets (FMP, Tradier `TRADIER_API_KEY`, `CF_API_TOKEN`, DB URL) live in env vars only.
 

@@ -100,6 +100,24 @@ _VALID_TOKEN = _make_token(_OSPREY_PASSWORD)
 # /api/version: deploy check (commit SHA + process start time only, no data).
 PUBLIC_PATHS = frozenset({"/api/health", "/api/ticker-sectors", "/api/version"})
 
+# Read-only agent key (insider-scanner #33): env AGENT_READ_KEY, accepted ONLY for GET on this allowlist.
+# Any other method or path with that key -> 403 (not 401). Unset/short key never matches. Revoke by deleting the env var.
+AGENT_READ_PATHS = frozenset({
+    "/api/eod-status",                       # nightly job status
+    "/api/political-trades/event-study",     # latest event-study run (results only)
+})
+_AGENT_KEY_MIN_LEN = 16
+
+
+def _agent_read_key() -> str:
+    return os.environ.get("AGENT_READ_KEY", "").strip()
+
+
+def _is_agent_key(tok: str) -> bool:
+    key = _agent_read_key()
+    return len(key) >= _AGENT_KEY_MIN_LEN and hmac.compare_digest(tok.encode(), key.encode())
+
+
 @app.before_request
 def check_auth():
     if request.method == "OPTIONS":
@@ -110,8 +128,14 @@ def check_auth():
         auth = request.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
             return jsonify({"error": "Unauthorized"}), 401
-        if not hmac.compare_digest(auth[7:], _VALID_TOKEN):
-            return jsonify({"error": "Unauthorized"}), 401
+        tok = auth[7:]
+        if hmac.compare_digest(tok.encode(), _VALID_TOKEN.encode()):
+            return None
+        if _is_agent_key(tok):
+            if request.method in ("GET", "HEAD") and request.path in AGENT_READ_PATHS:
+                return None
+            return jsonify({"error": "Forbidden: read-only agent key"}), 403
+        return jsonify({"error": "Unauthorized"}), 401
     return None
 
 # ── In-memory cache ───────────────────────────────────────────────────────────
