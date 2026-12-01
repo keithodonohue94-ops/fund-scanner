@@ -1,0 +1,38 @@
+# Runs every tests/*.py on each PR and on push to main (insider-scanner #34).
+# No secrets: the tests run offline (fakes, temp SQLite). A test that needs the network must skip itself with a message.
+name: tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}   # every push to main gets a full run
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: pip install -r requirements.txt
+      - name: Run every tests/*.py (stops on the first failure)
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: |
+          set -e
+          for f in tests/*.py; do
+            echo "::group::$f"
+            start=$(date +%s)
+            python "$f"
+            echo "::endgroup::"
+            echo "PASS $f ($(( $(date +%s) - start ))s)"
+          done
