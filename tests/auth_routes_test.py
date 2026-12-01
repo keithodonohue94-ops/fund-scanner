@@ -34,4 +34,36 @@ os.environ["RENDER_GIT_COMMIT"] = "abc123"
 r = c.get("/api/version")
 assert r.status_code == 200 and r.headers["Cache-Control"] == "no-store", (r.status_code, r.headers)
 assert set(r.get_json()) == {"service", "commit", "started_at"} and r.get_json()["commit"] == "abc123", r.get_json()
-print(f"ok: {checked} route/method pairs require the token")
+# read-only agent key (#33): GET on the allowlist only; anything else with the key -> 403; unset/short key never matches
+KEY = "k" * 40
+agent = {"Authorization": f"Bearer {KEY}"}
+os.environ.pop("AGENT_READ_KEY", None)
+assert c.get("/api/eod-status", headers=agent).status_code == 401                     # unset: no match
+for bad in ("", "   ", "short"):
+    os.environ["AGENT_READ_KEY"] = bad
+    assert c.get("/api/eod-status", headers={"Authorization": f"Bearer {bad}"}).status_code == 401, repr(bad)
+    assert c.get("/api/eod-status", headers={"Authorization": "Bearer "}).status_code == 401
+os.environ["AGENT_READ_KEY"] = "  " + KEY + "\n"                                      # env value is trimmed
+assert A.AGENT_READ_PATHS <= {r.rule for r in A.app.url_map.iter_rules()}, A.AGENT_READ_PATHS
+for p in A.AGENT_READ_PATHS:
+    assert c.get(p, headers=agent).status_code not in (401, 403), p
+    assert c.post(p, headers=agent).status_code == 403, p
+assert c.get("/api/eod-status", headers={"Authorization": "Bearer " + "k" * 39}).status_code == 401
+assert c.get("/api/eod-status", headers={"Authorization": "Bearer ünïcode"}).status_code == 401
+n403 = 0
+for rule in A.app.url_map.iter_rules():
+    path = rule.rule
+    if not path.startswith("/api/") or path in A.PUBLIC_PATHS:
+        continue
+    url = path.replace("<", "").replace(">", "")
+    for m in sorted(rule.methods - {"HEAD", "OPTIONS"}):
+        if m == "GET" and path in A.AGENT_READ_PATHS:
+            continue
+        code = c.open(url, method=m, headers=agent).status_code
+        assert code == 403, f"agent key: {m} {path} -> {code}"
+        n403 += 1
+assert c.get("/api/__no_such_route__", headers=agent).status_code == 403
+assert c.get("/api/eod-status", headers=ok).status_code == 200                         # login token unaffected
+os.environ.pop("AGENT_READ_KEY", None)
+assert c.get("/api/eod-status", headers=agent).status_code == 401                     # revoked by deleting the env var
+print(f"ok: {checked} route/method pairs require the token; agent key: {len(A.AGENT_READ_PATHS)} GETs allowed, {n403} refused (403)")
