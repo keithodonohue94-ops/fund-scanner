@@ -1,0 +1,173 @@
+"""FMP call meter (insider-scanner #29): counts every FMP request by job and endpoint, 429s, and the busiest minute.
+
+In memory only (no DB table, a few KB): today's counts plus the last 7 days' summaries, reset by a restart.
+A one-line daily total is logged when the New York date rolls over. The same file lives in insider-scanner and
+fund-scanner; both apps share one FMP key whose limit is 750 calls/minute.
+
+Job attribution: `with fmp_meter.job("eod"):` labels calls made in that context (a ContextVar, so it also reaches
+Starlette's threadpool for sync routes). Plain threads and thread pools don't inherit it (wrap them with `bound()`), so a call from an unlabelled thread is attributed to the single running job, "overlap:a+b" when
+several run at once, or "request" (a live tab / manual route) when none is running.
+
+`get(url, params, ...)` is the metered GET: on HTTP 429 it waits (Retry-After, else 5 s, 15 s, 30 s) and retries up to
+3 times instead of dropping the data.
+"""
+import contextvars
+import logging
+import threading
+import time
+from collections import Counter
+from contextlib import contextmanager
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+log = logging.getLogger(__name__)
+_NY = ZoneInfo("America/New_York")
+RETRY_WAITS = (5, 15, 30)
+
+_lock = threading.Lock()
+_label: contextvars.ContextVar = contextvars.ContextVar("fmp_job", default=None)   # propagates into FastAPI/Starlette threadpool calls
+_active: Counter = Counter()          # running job labels (count, so nested/duplicate labels are safe)
+_state = {"day": None, "calls": Counter(), "r429": Counter(), "minutes": Counter(), "peak_min": 0, "peak_at": None,
+          "retried_ok": 0, "gave_up": 0}
+_history: list = []                   # last 7 day summaries
+
+
+def _today() -> str:
+    return datetime.now(_NY).date().isoformat()
+
+
+def _summary(st: dict) -> dict:
+    by_job: Counter = Counter()
+    by_ep: Counter = Counter()
+    for (j, ep), n in st["calls"].items():
+        by_job[j] += n
+        by_ep[ep] += n
+    r429_job: Counter = Counter()
+    for (j, _ep), n in st["r429"].items():
+        r429_job[j] += n
+    return {"day": st["day"], "total": sum(st["calls"].values()), "http_429": sum(st["r429"].values()),
+            "retried_ok": st["retried_ok"], "gave_up_after_429": st["gave_up"],
+            "peak_per_minute": st["peak_min"], "peak_minute": st["peak_at"],
+            "by_job": dict(by_job.most_common()), "by_endpoint": dict(by_ep.most_common(25)),
+            "http_429_by_job": dict(r429_job.most_common())}
+
+
+def _roll(day: str):
+    """Caller holds _lock."""
+    if _state["day"] == day:
+        return
+    if _state["day"] is not None:
+        s = _summary(_state)
+        _history.append(s)
+        del _history[:-7]
+        log.info("FMP calls %s: total %d, 429 %d (retried ok %d, gave up %d), peak %d/min at %s, by job %s",
+                 s["day"], s["total"], s["http_429"], s["retried_ok"], s["gave_up_after_429"],
+                 s["peak_per_minute"], s["peak_minute"], s["by_job"])
+    _state.update(day=day, calls=Counter(), r429=Counter(), minutes=Counter(), peak_min=0, peak_at=None,
+                  retried_ok=0, gave_up=0)
+
+
+def current_job() -> str:
+    j = _label.get()
+    if j:
+        return j
+    with _lock:
+        running = sorted(k for k, v in _active.items() if v > 0)
+    if not running:
+        return "request"
+    return running[0] if len(running) == 1 else "overlap:" + "+".join(running)
+
+
+def set_thread_label(label: str | None):
+    """Label the current context without a with-block (Flask request hooks, Starlette middleware)."""
+    _label.set(label)
+
+
+@contextmanager
+def job(label: str):
+    tok = _label.set(label)
+    with _lock:
+        _active[label] += 1
+    try:
+        yield
+    finally:
+        _label.reset(tok)
+        with _lock:
+            _active[label] -= 1
+            if _active[label] <= 0:
+                del _active[label]
+
+
+def bound(fn, label: str | None = None):
+    """Wrap fn for a worker thread so its calls carry the submitting thread's job label."""
+    lab = label or current_job()
+
+    def run(*a, **k):
+        with job(lab):
+            return fn(*a, **k)
+    return run
+
+
+def _endpoint(url: str) -> str:
+    tail = url.split("/stable/", 1)[-1] if "/stable/" in url else url.rsplit("/", 1)[-1]
+    return tail.split("?", 1)[0][:60]
+
+
+def record(url: str, status: int | None):
+    """Count one request (status None = network error before a response)."""
+    j, ep = current_job(), _endpoint(url)
+    now = datetime.now(_NY)
+    minute = now.strftime("%H:%M")
+    with _lock:
+        _roll(now.date().isoformat())
+        _state["calls"][(j, ep)] += 1
+        if status == 429:
+            _state["r429"][(j, ep)] += 1
+        m = _state["minutes"]
+        m[minute] += 1
+        if m[minute] > _state["peak_min"]:
+            _state["peak_min"], _state["peak_at"] = m[minute], minute
+        if len(m) > 180:                       # keep only recent minutes (peak is already recorded)
+            for k in sorted(m)[:-120]:
+                del m[k]
+
+
+def get(session_get, url: str, params: dict, **kw):
+    """Metered GET with 429 back-off. `session_get` is requests.get (or a session's .get). Returns the last response;
+    network errors propagate after being counted."""
+    attempt = 0
+    while True:
+        try:
+            r = session_get(url, params=params, **kw)
+        except Exception:
+            record(url, None)
+            raise
+        record(url, r.status_code)
+        if r.status_code != 429:
+            if attempt:
+                with _lock:
+                    _state["retried_ok"] += 1
+            return r
+        if attempt >= len(RETRY_WAITS):
+            with _lock:
+                _state["gave_up"] += 1
+            log.warning("FMP 429 on %s: gave up after %d retries", _endpoint(url), attempt)
+            return r
+        wait = RETRY_WAITS[attempt]
+        try:
+            wait = max(wait, min(int(r.headers.get("Retry-After", 0)), 60))
+        except (TypeError, ValueError):
+            pass
+        log.warning("FMP 429 on %s (job %s): waiting %ds, retry %d/%d", _endpoint(url), current_job(), wait,
+                    attempt + 1, len(RETRY_WAITS))
+        time.sleep(wait)
+        attempt += 1
+
+
+def snapshot() -> dict:
+    with _lock:
+        _roll(_today())
+        today = _summary(_state)
+        running = sorted(_active)
+    return {"today": today, "previous_days": list(reversed(_history)), "running_jobs": running,
+            "note": "in memory since the last restart; New York dates"}

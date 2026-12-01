@@ -14,6 +14,7 @@ import os
 import time
 import logging
 import concurrent.futures
+import fmp_meter
 import requests
 
 logger = logging.getLogger(__name__)
@@ -129,14 +130,11 @@ def _safe_float(val):
 
 
 def _fmp_get(url: str, params: dict) -> list | dict | None:
-    """GET from FMP API, return parsed JSON or None on error."""
+    """GET from FMP API, return parsed JSON or None on error. Metered by job/endpoint; a 429 backs off and retries
+    up to 3 times (fmp_meter, insider-scanner #29)."""
     params["apikey"] = FMP_API_KEY
     try:
-        r = requests.get(url, params=params, headers=FMP_HEADERS, timeout=15)
-        if r.status_code == 429:
-            logger.warning("FMP rate limit — waiting 10s")
-            time.sleep(10)
-            r = requests.get(url, params=params, headers=FMP_HEADERS, timeout=15)
+        r = fmp_meter.get(requests.get, url, params, headers=FMP_HEADERS, timeout=15)
         if r.status_code != 200:
             logger.warning("FMP %s HTTP %d: %s", url, r.status_code, r.text[:200])
             return None
@@ -997,7 +995,8 @@ def scan_tickers(tickers: list, delay: float = 0) -> list:
 
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        future_map = {pool.submit(_fetch_all, sym): sym for sym in tickers}
+        _fetch = fmp_meter.bound(_fetch_all)          # pool threads keep the caller's job label for the FMP meter
+        future_map = {pool.submit(_fetch, sym): sym for sym in tickers}
         for future in concurrent.futures.as_completed(future_map):
             sym = future_map[future]
             try:

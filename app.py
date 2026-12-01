@@ -63,6 +63,7 @@ def _get_universes():
 
 UNIVERSES = _get_universes()
 import db as _db
+import fmp_meter
 
 def _resolve_universe_tickers(universe_key: str) -> list:
     """Resolve tickers for a universe key from the shared DB (single source of truth)."""
@@ -137,6 +138,17 @@ def check_auth():
             return jsonify({"error": "Forbidden: read-only agent key"}), 403
         return jsonify({"error": "Unauthorized"}), 401
     return None
+
+@app.before_request
+def _fmp_label_request():
+    # FMP meter (#29): calls made while serving a request — and threads it starts — count as "route:<path>"
+    fmp_meter.set_thread_label("route:" + request.path[:60])
+
+
+@app.teardown_request
+def _fmp_clear_request_label(_exc=None):
+    fmp_meter.set_thread_label(None)
+
 
 # ── In-memory cache ───────────────────────────────────────────────────────────
 CACHE: dict = {}
@@ -807,27 +819,45 @@ def _run_wing_eod():
 # restarts, is DST-aware, and one failing step can't kill the others.
 from apscheduler.schedulers.background import BackgroundScheduler
 
-_EOD_STATE = {"running": False, "stage": None, "started": None, "finished": None, "error": None, "last_ok": None}
+_EOD_STATE = {"running": False, "stage": None, "started": None, "finished": None, "error": None, "last_ok": None,
+              "duration_s": None, "stage_secs": {}, "_stage_t0": None, "_t0": None}
 _PRICE_BACKFILL_STATE = {"running": False}
 _price_backfill_lock = threading.Lock()
 _eod_lock = threading.Lock()
 
 
 def _eod_job():
+    with fmp_meter.job("eod"):
+        return _eod_job_run()
+
+
+def _eod_stage(name: str):
+    """Set the EOD stage and record how long the previous stage took (seconds) — runtime measurement for #29."""
+    now = time.monotonic()
+    prev, t0 = _EOD_STATE.get("stage"), _EOD_STATE.get("_stage_t0")
+    if prev and t0 is not None:
+        _EOD_STATE["stage_secs"][prev] = round(_EOD_STATE["stage_secs"].get(prev, 0) + now - t0, 1)
+    _EOD_STATE["stage"], _EOD_STATE["_stage_t0"] = name, now
+
+
+def _eod_job_run():
     if not _eod_lock.acquire(blocking=False):
         logger.info("EOD job already running — skipping")
         return
-    _EOD_STATE.update(running=True, started=_now(), finished=None, error=None, stage="starting")
+    _EOD_STATE.update(running=True, started=_now(), finished=None, error=None, stage=None, stage_secs={},
+                      duration_s=None, _stage_t0=None, _t0=time.monotonic())
+    _eod_stage("starting")
     try:
         # ── EOD fundamentals scan ─────────────────────────────────────────────
         _eod_universes = list(dict.fromkeys(SCAN_ORDER + list(_load_universes_from_db().keys())))
         logger.info("EOD — starting fundamentals scan (%d universes)", len(_eod_universes))
         for ukey in _eod_universes:
-            _EOD_STATE["stage"] = f"fundamentals:{ukey}"
+            _eod_stage(f"fundamentals:{ukey}")
             _run_scan(ukey, save_to_db=True)
             time.sleep(15)
         logger.info("EOD scan complete.")
 
+        _eod_stage("earnings:nightly")
         # ── Earnings: report-day + overdue actuals + last-quarter backstop ─────
         #   1. pending  — report date has arrived but EPS/revenue actual still
         #                 null (retried nightly until FMP posts both numbers)
@@ -871,7 +901,7 @@ def _eod_job():
         # ── Upcoming-quarter estimates for every ticker ───────────────────────
         #   /api/earnings serves large requests (All Universes) from the DB without a live call per
         #   ticker, so refresh each ticker's upcoming row nightly to keep consensus estimates current.
-        _EOD_STATE["stage"] = "earnings:upcoming"
+        _eod_stage("earnings:upcoming")
         try:
             n_up = 0
             for _tk in sorted(set(_all_tickers()) - todays_reporters):
@@ -887,6 +917,7 @@ def _eod_job():
         except Exception as exc:
             logger.error("Upcoming estimate refresh error: %s", exc)
 
+        _eod_stage("political")
         # ── Political trades refresh ──────────────────────────────────────────
         try:
             trades   = _fetch_political_trades(tickers=_all_tickers(), limit=100)
@@ -909,6 +940,7 @@ def _eod_job():
         except Exception as exc:
             logger.error("Political trades refresh-last-prices error: %s", exc)
 
+        _eod_stage("technicals")
         # ── Technicals EOD (Moving Averages + Market Strength tabs) ───────────
         try:
             logger.info("Starting technicals EOD scan…")
@@ -916,6 +948,7 @@ def _eod_job():
         except Exception as exc:
             logger.error("Technicals EOD error: %s", exc)
 
+        _eod_stage("wing")
         # ── Wing Scanner EOD (Options Skew tab) ──────────────────────────────
         try:
             logger.info("Starting wing scanner EOD (Tradier)…")
@@ -924,14 +957,16 @@ def _eod_job():
             logger.error("Wing scanner EOD error: %s", exc)
 
 
-        _EOD_STATE["stage"] = "cloudflare purge"
+        _eod_stage("cloudflare purge")
         _purge_cloudflare_cache()
         _EOD_STATE["last_ok"] = _now()
     except Exception as exc:
         logger.exception("EOD job failed")
         _EOD_STATE["error"] = f"{type(exc).__name__}: {exc}"
     finally:
-        _EOD_STATE.update(running=False, finished=_now(), stage=None)
+        _eod_stage(None)
+        _EOD_STATE.update(running=False, finished=_now(), stage=None,
+                          duration_s=round(time.monotonic() - _EOD_STATE["_t0"], 1))
         _eod_lock.release()
 
 
@@ -947,7 +982,7 @@ def _startup_tasks():
     try:
         if _db.count_earnings() == 0:
             logger.info("Earnings table empty — launching backfill thread")
-            threading.Thread(target=_earnings_backfill, daemon=True).start()
+            threading.Thread(target=fmp_meter.bound(_earnings_backfill), daemon=True).start()
     except Exception as exc:
         logger.error("Startup earnings check failed: %s", exc)
     # Catch-up: if the service was down at the scheduled time, run today's EOD once now
@@ -965,7 +1000,7 @@ def _startup_tasks():
 _scheduler = BackgroundScheduler(timezone="America/New_York")
 _scheduler.add_job(_eod_job, "cron", day_of_week="mon-fri", hour=16, minute=20, id="eod",
                    misfire_grace_time=6 * 3600, coalesce=True, max_instances=1)
-_scheduler.add_job(_refresh_earnings_calendar, "cron", day_of_week="sun", hour=18, minute=0, id="calendar",
+_scheduler.add_job(fmp_meter.bound(_refresh_earnings_calendar, "calendar"), "cron", day_of_week="sun", hour=18, minute=0, id="calendar",
                    misfire_grace_time=6 * 3600, coalesce=True)
 
 
@@ -977,14 +1012,15 @@ def eod_status():
     except Exception as exc:
         today_rows = {"error": str(exc)}
     jobs = [{"id": j.id, "next_run": j.next_run_time.isoformat() if j.next_run_time else None} for j in _scheduler.get_jobs()]
-    return jsonify({**_EOD_STATE, "jobs": jobs, "fundamentals_saved_today": today_rows})
+    st = {k: v for k, v in _EOD_STATE.items() if not k.startswith("_")}
+    return jsonify({**st, "jobs": jobs, "fundamentals_saved_today": today_rows, "fmp": fmp_meter.snapshot()})
 
 
 @app.route("/api/eod-run", methods=["POST"])
 def eod_run():
     if _EOD_STATE["running"]:
         return jsonify({"status": "already running", **_EOD_STATE})
-    threading.Thread(target=_eod_job, daemon=True).start()
+    threading.Thread(target=fmp_meter.bound(_eod_job, "eod"), daemon=True).start()
     return jsonify({"status": "started"})
 
 
@@ -1062,7 +1098,7 @@ def results():
 
     if not data:
         if universe in UNIVERSES and universe not in SCANNING:
-            t = threading.Thread(target=_run_scan, args=(universe,), daemon=True)
+            t = threading.Thread(target=fmp_meter.bound(_run_scan, "live_scan"), args=(universe,), daemon=True)
             t.start()
         return jsonify({
             "status":     "no_data",
@@ -1099,7 +1135,7 @@ def trigger_scan():
     with _cache_lock:
         CACHE.pop(universe, None)
 
-    t = threading.Thread(target=_run_scan, args=(universe,), kwargs={"tickers": tickers}, daemon=True)
+    t = threading.Thread(target=fmp_meter.bound(_run_scan, "live_scan"), args=(universe,), kwargs={"tickers": tickers}, daemon=True)
     t.start()
     return jsonify({"status": "scanning", "universe": universe})
 
@@ -1172,7 +1208,7 @@ def earnings_catchup():
                     len(to_fetch), len(pending), cutoff, len(missing))
         _fetch_and_persist_earnings(to_fetch, label="catchup")
         logger.info("Earnings catch-up complete.")
-    threading.Thread(target=_run, daemon=True).start()
+    threading.Thread(target=fmp_meter.bound(_run), daemon=True).start()
     return jsonify({
         "status":           "started",
         "target_label":     _db.current_target_label(),
@@ -1435,7 +1471,7 @@ def options_skew_scan():
         WING_LIVE[universe] = {"running": True, "scanned": 0, "total": len(tickers), "results": [], "pairs_by_ticker": {},
                                "tickers": list(tickers), "started": _now(), "scanned_at": None, "error": None, "diag": {},
                                "params": {**W.DEFAULTS, **params}}
-    threading.Thread(target=_wing_live_scan, args=(universe, list(tickers), params), daemon=True).start()
+    threading.Thread(target=fmp_meter.bound(_wing_live_scan), args=(universe, list(tickers), params), daemon=True).start()
     return jsonify({"status": "started", "total": len(tickers)})
 
 
@@ -1574,7 +1610,7 @@ def backfill_political_trades():
         trades   = _fetch_political_trades(tickers=_all_tickers())
         inserted = _db.upsert_political_trades(trades)
         logger.info("Political trades backfill done — %d fetched, %d new", len(trades), inserted)
-    threading.Thread(target=_run, daemon=True).start()
+    threading.Thread(target=fmp_meter.bound(_run), daemon=True).start()
     return jsonify({"status": "backfill_started"})
 
 
@@ -1602,7 +1638,7 @@ def backfill_political_trades_year():
         )
         inserted = _db.upsert_political_trades(trades)
         logger.info("Political trades year backfill done — year=%s %d fetched, %d new", year, len(trades), inserted)
-    threading.Thread(target=_run, daemon=True).start()
+    threading.Thread(target=fmp_meter.bound(_run), daemon=True).start()
     return jsonify({"status": "year_backfill_started", "year": year, "from": from_date, "to": to_date})
 
 
@@ -1620,7 +1656,7 @@ def backfill_political_trades_historical():
         trades   = fetch_political_trades_historical(from_date=from_date, to_date=to_date)
         inserted = _db.upsert_political_trades(trades)
         logger.info("Historical backfill done — %d fetched, %d new", len(trades), inserted)
-    threading.Thread(target=_run, daemon=True).start()
+    threading.Thread(target=fmp_meter.bound(_run), daemon=True).start()
     return jsonify({"status": "historical_backfill_started", "from_date": from_date, "to_date": to_date})
 
 
@@ -1664,7 +1700,7 @@ def backfill_political_trades_forward_prices():
             logger.error("backfill-forward-prices error: %s", exc)
             try: session.close()
             except: pass
-    threading.Thread(target=_run, daemon=True).start()
+    threading.Thread(target=fmp_meter.bound(_run), daemon=True).start()
     return jsonify({"status": "forward_price_backfill_started"})
 
 
@@ -1782,7 +1818,7 @@ def backfill_trade_prices_endpoint():
         finally:
             _PRICE_BACKFILL_STATE.update(running=False, finished=_now())
             _price_backfill_lock.release()
-    threading.Thread(target=_run, daemon=True).start()
+    threading.Thread(target=fmp_meter.bound(_run), daemon=True).start()
     return jsonify({"status": "backfill_prices_started", "batch": batch})
 
 
@@ -1896,7 +1932,7 @@ def _now():
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 # Start background scheduler when module loads (works with gunicorn too)
-_bg_thread = threading.Thread(target=_startup_tasks, daemon=True)
+_bg_thread = threading.Thread(target=fmp_meter.bound(_startup_tasks, "startup"), daemon=True)
 _scheduler.start()
 _bg_thread.start()
 
