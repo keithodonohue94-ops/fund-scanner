@@ -984,7 +984,7 @@ def _startup_tasks():
     try:
         if _db.count_earnings() == 0:
             logger.info("Earnings table empty — launching backfill thread")
-            threading.Thread(target=fmp_meter.bound(_earnings_backfill), daemon=True).start()
+            threading.Thread(target=fmp_meter.bound(_earnings_backfill, "earnings_backfill"), daemon=True).start()
     except Exception as exc:
         logger.error("Startup earnings check failed: %s", exc)
     # Catch-up: if the service was down at the scheduled time, run today's EOD once now
@@ -1210,7 +1210,7 @@ def earnings_catchup():
                     len(to_fetch), len(pending), cutoff, len(missing))
         _fetch_and_persist_earnings(to_fetch, label="catchup")
         logger.info("Earnings catch-up complete.")
-    threading.Thread(target=fmp_meter.bound(_run), daemon=True).start()
+    threading.Thread(target=fmp_meter.bound(_run, "manual_backfill"), daemon=True).start()
     return jsonify({
         "status":           "started",
         "target_label":     _db.current_target_label(),
@@ -1473,7 +1473,7 @@ def options_skew_scan():
         WING_LIVE[universe] = {"running": True, "scanned": 0, "total": len(tickers), "results": [], "pairs_by_ticker": {},
                                "tickers": list(tickers), "started": _now(), "scanned_at": None, "error": None, "diag": {},
                                "params": {**W.DEFAULTS, **params}}
-    threading.Thread(target=fmp_meter.bound(_wing_live_scan), args=(universe, list(tickers), params), daemon=True).start()
+    threading.Thread(target=fmp_meter.bound(_wing_live_scan, "live_scan"), args=(universe, list(tickers), params), daemon=True).start()
     return jsonify({"status": "started", "total": len(tickers)})
 
 
@@ -1612,7 +1612,7 @@ def backfill_political_trades():
         trades   = _fetch_political_trades(tickers=_all_tickers())
         inserted = _db.upsert_political_trades(trades)
         logger.info("Political trades backfill done — %d fetched, %d new", len(trades), inserted)
-    threading.Thread(target=fmp_meter.bound(_run), daemon=True).start()
+    threading.Thread(target=fmp_meter.bound(_run, "manual_backfill"), daemon=True).start()
     return jsonify({"status": "backfill_started"})
 
 
@@ -1640,7 +1640,7 @@ def backfill_political_trades_year():
         )
         inserted = _db.upsert_political_trades(trades)
         logger.info("Political trades year backfill done — year=%s %d fetched, %d new", year, len(trades), inserted)
-    threading.Thread(target=fmp_meter.bound(_run), daemon=True).start()
+    threading.Thread(target=fmp_meter.bound(_run, "manual_backfill"), daemon=True).start()
     return jsonify({"status": "year_backfill_started", "year": year, "from": from_date, "to": to_date})
 
 
@@ -1658,7 +1658,7 @@ def backfill_political_trades_historical():
         trades   = fetch_political_trades_historical(from_date=from_date, to_date=to_date)
         inserted = _db.upsert_political_trades(trades)
         logger.info("Historical backfill done — %d fetched, %d new", len(trades), inserted)
-    threading.Thread(target=fmp_meter.bound(_run), daemon=True).start()
+    threading.Thread(target=fmp_meter.bound(_run, "manual_backfill"), daemon=True).start()
     return jsonify({"status": "historical_backfill_started", "from_date": from_date, "to_date": to_date})
 
 
@@ -1702,7 +1702,7 @@ def backfill_political_trades_forward_prices():
             logger.error("backfill-forward-prices error: %s", exc)
             try: session.close()
             except: pass
-    threading.Thread(target=fmp_meter.bound(_run), daemon=True).start()
+    threading.Thread(target=fmp_meter.bound(_run, "manual_backfill"), daemon=True).start()
     return jsonify({"status": "forward_price_backfill_started"})
 
 
@@ -1820,7 +1820,7 @@ def backfill_trade_prices_endpoint():
         finally:
             _PRICE_BACKFILL_STATE.update(running=False, finished=_now())
             _price_backfill_lock.release()
-    threading.Thread(target=fmp_meter.bound(_run), daemon=True).start()
+    threading.Thread(target=fmp_meter.bound(_run, "manual_backfill"), daemon=True).start()
     return jsonify({"status": "backfill_prices_started", "batch": batch})
 
 

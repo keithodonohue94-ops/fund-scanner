@@ -27,7 +27,7 @@ migrations.
 
 ## FMP meter (insider-scanner #29)
 `fmp_meter.py` is the same file as insider-scanner's (change both). `scanner._fmp_get` goes through it: counts by job
-(`eod`, `calendar`, `startup`, `live_scan`, `event_study`, `route:<path>`) and endpoint, 429 back-off + 3 retries.
+(`eod`, `calendar`, `startup`, `live_scan`, `event_study`, `manual_backfill`, `earnings_backfill`, `route:<path>`) and endpoint, 429 back-off + 3 retries.
 Thread pools must wrap work with `fmp_meter.bound(fn)`. `GET /api/eod-status` → `fmp`, `duration_s`, `stage_secs`.
 
 ## Deploy check
