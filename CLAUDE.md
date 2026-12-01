@@ -25,6 +25,11 @@ migrations.
 - Options-skew rules must match `tests/wing_reference_worker.js` in insider-scanner (`tests/wing_parity.py` there).
 - Secrets (FMP, Tradier `TRADIER_API_KEY`, `CF_API_TOKEN`, DB URL) live in env vars only.
 
+## FMP meter (insider-scanner #29)
+`fmp_meter.py` is the same file as insider-scanner's (change both). `scanner._fmp_get` goes through it: counts by job
+(`eod`, `calendar`, `startup`, `live_scan`, `event_study`, `manual_backfill`, `earnings_backfill`, `route:<path>`) and endpoint, 429 back-off + 3 retries.
+Thread pools must wrap work with `fmp_meter.bound(fn)`. `GET /api/eod-status` → `fmp`, `duration_s`, `stage_secs`.
+
 ## Deploy check
 `GET /api/version` (public, no-store) returns `{service, commit, started_at}` (`RENDER_GIT_COMMIT`, process start).
 

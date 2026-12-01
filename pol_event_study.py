@@ -426,7 +426,8 @@ def start(since: str = "2012-01-01") -> dict:
             STATE.update(running=False)
             _lock.release()
 
-    threading.Thread(target=work, daemon=True, name="pol-event-study").start()
+    import fmp_meter
+    threading.Thread(target=fmp_meter.bound(work, "event_study"), daemon=True, name="pol-event-study").start()
     return {"status": "started", "run_id": run_id}
 
 

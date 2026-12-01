@@ -63,7 +63,8 @@ for rule in A.app.url_map.iter_rules():
         assert code == 403, f"agent key: {m} {path} -> {code}"
         n403 += 1
 assert c.get("/api/__no_such_route__", headers=agent).status_code == 403
-assert c.get("/api/eod-status", headers=ok).status_code == 200                         # login token unaffected
+r = c.get("/api/eod-status", headers=ok)                                               # login token unaffected
+assert r.status_code == 200 and "today" in r.get_json()["fmp"] and "_t0" not in r.get_json(), r.get_json()
 os.environ.pop("AGENT_READ_KEY", None)
 assert c.get("/api/eod-status", headers=agent).status_code == 401                     # revoked by deleting the env var
 print(f"ok: {checked} route/method pairs require the token; agent key: {len(A.AGENT_READ_PATHS)} GETs allowed, {n403} refused (403)")
