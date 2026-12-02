@@ -5,6 +5,7 @@ import os, sys, threading
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import fmp_meter as M  # noqa: E402
 
+M.RATE_PER_MIN = 0                            # throttle off for the counting tests; tested on its own below
 sleeps = []
 M.time.sleep = lambda s: sleeps.append(s)
 M.random.uniform = lambda a, b: 1.0          # no jitter in tests
@@ -107,4 +108,48 @@ with M.job("eod"):
     assert scanner._fmp_get(U + "ratios-ttm", {"symbol": "X"}) == [{"ok": 1}]
 s = M.snapshot()["today"]
 assert s["by_endpoint"] == {"ratios-ttm": 2} and s["http_429"] == 1, s
+
+# throttle: token bucket, fake clock. 120/min = 2/s, burst 10
+clock = [1000.0]
+tsl = []
+def fake_sleep(x):
+    tsl.append(x)
+    clock[0] += x
+M._mono, M._tsleep = (lambda: clock[0]), fake_sleep
+M.RATE_PER_MIN, M.BURST = 120, 10
+M._bucket.update(tokens=10.0, t=None)
+M._state["day"] = None
+with M.job("eod"):
+    for _ in range(10):
+        assert M.throttle() == 0.0              # the burst goes straight through
+    assert abs(M.throttle() - 0.5) < 1e-9       # 11th waits for one slot at 2/s
+    assert abs(M.throttle() - 0.5) < 1e-9
+    t0 = clock[0]
+    for _ in range(120):
+        M.throttle()
+    assert abs(clock[0] - t0 - 60.0) < 1e-6     # 120 more calls take a minute: the rate holds
+clock[0] += 3600                                 # idle: bucket refills only up to the burst
+with M.job("eod"):
+    for _ in range(10):
+        assert M.throttle() == 0.0
+    assert M.throttle() > 0
+# a live request never waits more than ROUTE_MAX_THROTTLE_S: it goes now and gives the slot back
+M._bucket.update(tokens=-20.0, t=clock[0])
+M.set_thread_label("route:/api/earnings")
+n0 = len(tsl)
+assert M.throttle() == 0.0 and len(tsl) == n0 and M._bucket["tokens"] == -20.0
+M.set_thread_label(None)
+M._bucket.update(tokens=-1.0, t=clock[0])        # short wait (0.5 s + 0.5 s) is fine for a live request too
+assert abs(M.throttle() - 1.0) < 1e-9
+th = M.snapshot()["today"]["throttle"]
+assert th["rate_per_min"] == 120 and th["skipped"] == 1 and th["waited_calls"] >= 120 and th["wait_s"] > 60, th
+# get() takes a slot before every attempt, retries included
+M._bucket.update(tokens=0.0, t=clock[0])
+n0 = len(tsl)
+sleeps.clear()
+with M.job("eod"):
+    M.get(fake([429, 200]), U + "quote", {})
+assert len(tsl) - n0 == 2, tsl[n0:]
+M.RATE_PER_MIN = 0
+assert M.throttle() == 0.0
 print("FMP METER OK")

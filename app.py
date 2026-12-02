@@ -1010,7 +1010,7 @@ _scheduler.add_job(fmp_meter.bound(_refresh_earnings_calendar, "calendar"), "cro
 def eod_status():
     """Is the nightly persistence running, and what did it save today?"""
     try:
-        today_rows = _db.snapshot_counts_for(date.today())
+        today_rows = _db.snapshot_counts_for(_ny_today())   # NY trade date, as the rows are saved
     except Exception as exc:
         today_rows = {"error": str(exc)}
     jobs = [{"id": j.id, "next_run": j.next_run_time.isoformat() if j.next_run_time else None} for j in _scheduler.get_jobs()]

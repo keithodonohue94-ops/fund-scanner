@@ -29,6 +29,9 @@ migrations.
 `fmp_meter.py` is the same file as insider-scanner's (change both). `scanner._fmp_get` goes through it: counts by job
 (`eod`, `calendar`, `startup`, `live_scan`, `event_study`, `manual_backfill`, `earnings_backfill`, `route:<path>`) and endpoint, 429 back-off + 3 retries.
 Thread pools must wrap work with `fmp_meter.bound(fn)`. `GET /api/eod-status` → `fmp`, `duration_s`, `stage_secs`.
+Throttle: a per-process token bucket, `FMP_RATE_PER_MIN` (default 300/min, burst 10); live requests wait ≤2 s.
+Snapshot rows (`save_snapshot`, `save_technicals_snapshot`) and `/api/eod-status` use the New York trade date
+(`db.ny_today()`), not the container's UTC date.
 
 ## Deploy check
 `GET /api/version` (public, no-store) returns `{service, commit, started_at}` (`RENDER_GIT_COMMIT`, process start).
