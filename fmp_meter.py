@@ -13,8 +13,10 @@ jitter, at most 50 s in all) and retries up to 3 times instead of dropping the d
 ~2 s so it never stalls a worker.
 
 Throttle: every request first takes a token from a per-process bucket (FMP_RATE_PER_MIN, default 300/min, burst 10),
-so the two apps together stay near 600/min, under the key's shared 750/min. A background job waits for its slot; a
-live request waits at most ~2 s and then goes anyway (counted as `throttle_skipped`). Waits are summed per day.
+so the two apps together stay near 600/min, under the key's shared 750/min. A background job waits for its slot.
+Live work (a request, or a tab's `live_scan`) is unthrottled while no background job runs; while one runs, a live_scan
+queues for slots and a single request waits at most ~2 s and then goes anyway (`throttle_skipped`). Waits are summed
+per day.
 """
 import atexit
 import contextvars
@@ -176,7 +178,14 @@ def throttle():
     rate = RATE_PER_MIN / 60.0
     if rate <= 0:
         return 0.0
-    live = _is_live(current_job())
+    label = current_job()
+    live = _is_live(label) or label == "live_scan"
+    if live:
+        with _lock:
+            bg = [k for k, v in _active.items() if v > 0 and k != "live_scan"]
+        if not bg:
+            return 0.0                         # a live tab with no background job running: unthrottled, as before
+        live = label != "live_scan"            # live_scan threads queue behind the job; a single request only waits ≤2 s
     with _bucket_lock:
         now = _mono()
         b = _bucket

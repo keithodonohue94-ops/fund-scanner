@@ -133,14 +133,22 @@ with M.job("eod"):
     for _ in range(10):
         assert M.throttle() == 0.0
     assert M.throttle() > 0
-# a live request never waits more than ROUTE_MAX_THROTTLE_S: it goes now and gives the slot back
+# live work with no background job running is not throttled and takes no slot
 M._bucket.update(tokens=-20.0, t=clock[0])
-M.set_thread_label("route:/api/earnings")
 n0 = len(tsl)
 assert M.throttle() == 0.0 and len(tsl) == n0 and M._bucket["tokens"] == -20.0
-M.set_thread_label(None)
-M._bucket.update(tokens=-1.0, t=clock[0])        # short wait (0.5 s + 0.5 s) is fine for a live request too
-assert abs(M.throttle() - 1.0) < 1e-9
+with M.job("live_scan"):
+    assert M.throttle() == 0.0 and M._bucket["tokens"] == -20.0
+with M.job("eod"):
+    # while a job runs, a live request never waits more than ROUTE_MAX_THROTTLE_S: it goes now and gives the slot back
+    M.set_thread_label("route:/api/earnings")
+    assert M.throttle() == 0.0 and len(tsl) == n0 and M._bucket["tokens"] == -20.0
+    M._bucket.update(tokens=-1.0, t=clock[0])    # a short wait (0.5 s + 0.5 s) is fine for a live request
+    assert abs(M.throttle() - 1.0) < 1e-9
+    M.set_thread_label(None)
+    with M.job("live_scan"):                     # a live_scan thread queues behind the job (no 2 s cap)
+        M._bucket.update(tokens=-20.0, t=clock[0])
+        assert M.throttle() > M.ROUTE_MAX_THROTTLE_S
 th = M.snapshot()["today"]["throttle"]
 assert th["rate_per_min"] == 120 and th["skipped"] == 1 and th["waited_calls"] >= 120 and th["wait_s"] > 60, th
 # get() takes a slot before every attempt, retries included
