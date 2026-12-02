@@ -435,6 +435,13 @@ def _run_once_migrations():
 
 # ── Fundamentals snapshot functions ──────────────────────────────────────────
 
+def ny_today() -> date:
+    """Trade date in New York. Render runs on UTC, so date.today() rolls over at 19:00/20:00 ET: an EOD finishing
+    (or kicked) after that was stored under tomorrow's date and the watchdog saw 'nothing saved today' (#29)."""
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("America/New_York")).date()
+
+
 def save_snapshot(universe: str, results: list):
     """
     Upsert a list of ticker dicts for today's date.
@@ -442,7 +449,7 @@ def save_snapshot(universe: str, results: list):
     """
     if not results:
         return
-    today = date.today()
+    today = ny_today()
     session = _Session()
     inserted = updated = 0
     try:
@@ -607,7 +614,7 @@ def save_technicals_snapshot(universe: str, results: list):
     """Upsert technicals rows for today. One row per (date, universe, ticker)."""
     if not results:
         return
-    today = date.today()
+    today = ny_today()
     session = _Session()
     inserted = updated = 0
     try:

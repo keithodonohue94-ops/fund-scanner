@@ -11,10 +11,17 @@ several run at once, or "request" (a live tab / manual route) when none is runni
 `get(url, params, ...)` is the metered GET: on HTTP 429 a background job waits (max of Retry-After and 5/15/30 s, with
 jitter, at most 50 s in all) and retries up to 3 times instead of dropping the data; a live request retries once after
 ~2 s so it never stalls a worker.
+
+Throttle: every request first takes a token from a per-process bucket (FMP_RATE_PER_MIN, default 300/min, burst 10),
+so the two apps together stay near 600/min, under the key's shared 750/min. A background job waits for its slot.
+Live work (a request, or a tab's `live_scan`) is unthrottled while no background job runs; while one runs, a live_scan
+queues for slots and a single request waits at most ~2 s and then goes anyway (`throttle_skipped`). Waits are summed
+per day.
 """
 import atexit
 import contextvars
 import logging
+import os
 import random
 import threading
 import time
@@ -29,11 +36,28 @@ RETRY_WAITS = (5, 15, 30)            # background jobs: back-off before retries 
 ROUTE_RETRY_WAITS = (2,)             # live requests (label "route:..." / "request"): one short retry, never a long stall
 MAX_TOTAL_WAIT_S = 50                # cap on all back-off for one call, Retry-After included
 
+
+def _env_rate() -> float:
+    try:
+        return max(0.0, float(os.environ.get("FMP_RATE_PER_MIN", "300") or 300))
+    except ValueError:
+        return 300.0
+
+
+RATE_PER_MIN = _env_rate()           # per process; 0 disables the throttle
+BURST = 10                           # tokens that can be spent at once after an idle spell
+ROUTE_MAX_THROTTLE_S = 2.0           # a live request never waits longer than this for a slot
+_mono = time.monotonic               # bound at import so tests can stub time.sleep without touching the throttle
+_tsleep = time.sleep
+_bucket_lock = threading.Lock()
+_bucket = {"tokens": float(BURST), "t": None}
+
 _lock = threading.Lock()
 _label: contextvars.ContextVar = contextvars.ContextVar("fmp_job", default=None)   # propagates into FastAPI/Starlette threadpool calls
 _active: Counter = Counter()          # running job labels (count, so nested/duplicate labels are safe)
 _state = {"day": None, "calls": Counter(), "r429": Counter(), "minutes": Counter(), "peak_min": 0, "peak_at": None,
-          "retried_ok": 0, "gave_up": 0}
+          "retried_ok": 0, "gave_up": 0,
+          "throttled": 0, "throttle_wait_s": 0.0, "throttle_skipped": 0}
 _history: list = []                   # last 7 day summaries
 
 
@@ -53,6 +77,8 @@ def _summary(st: dict) -> dict:
     return {"day": st["day"], "total": sum(st["calls"].values()), "http_429": sum(st["r429"].values()),
             "retried_ok": st["retried_ok"], "gave_up_after_429": st["gave_up"],
             "peak_per_minute": st["peak_min"], "peak_minute": st["peak_at"],
+            "throttle": {"rate_per_min": RATE_PER_MIN, "waited_calls": st.get("throttled", 0),
+                         "wait_s": round(st.get("throttle_wait_s", 0.0), 1), "skipped": st.get("throttle_skipped", 0)},
             "by_job": dict(by_job.most_common()), "by_endpoint": dict(by_ep.most_common(25)),
             "http_429_by_job": dict(r429_job.most_common())}
 
@@ -69,7 +95,7 @@ def _roll(day: str):
                  s["day"], s["total"], s["http_429"], s["retried_ok"], s["gave_up_after_429"],
                  s["peak_per_minute"], s["peak_minute"], s["by_job"])
     _state.update(day=day, calls=Counter(), r429=Counter(), minutes=Counter(), peak_min=0, peak_at=None,
-                  retried_ok=0, gave_up=0)
+                  retried_ok=0, gave_up=0, throttled=0, throttle_wait_s=0.0, throttle_skipped=0)
 
 
 def current_job() -> str:
@@ -142,11 +168,55 @@ def record(url: str, status: int | None):
                 del m[k]
 
 
+def _is_live(label: str) -> bool:
+    return label == "request" or label.startswith("route:")
+
+
+def throttle():
+    """Take one slot from the token bucket, sleeping until it is ours. Slots are reserved under the lock (the bucket
+    may go negative), so concurrent threads queue in order instead of waking together. Returns seconds waited."""
+    rate = RATE_PER_MIN / 60.0
+    if rate <= 0:
+        return 0.0
+    label = current_job()
+    live = _is_live(label) or label == "live_scan"
+    if live:
+        with _lock:
+            bg = [k for k, v in _active.items() if v > 0 and k != "live_scan"]
+        if not bg:
+            return 0.0                         # a live tab with no background job running: unthrottled, as before
+        live = label != "live_scan"            # live_scan threads queue behind the job; a single request only waits ≤2 s
+    with _bucket_lock:
+        now = _mono()
+        b = _bucket
+        if b["t"] is not None:
+            b["tokens"] = min(float(BURST), b["tokens"] + (now - b["t"]) * rate)
+        b["t"] = now
+        b["tokens"] -= 1.0
+        wait = -b["tokens"] / rate if b["tokens"] < 0 else 0.0
+        if live and wait > ROUTE_MAX_THROTTLE_S:
+            b["tokens"] += 1.0                 # give the slot back: a live request goes now rather than stall a worker
+            skipped, wait = True, 0.0
+        else:
+            skipped = False
+    with _lock:
+        _roll(_today())
+        if skipped:
+            _state["throttle_skipped"] += 1
+        elif wait > 0:
+            _state["throttled"] += 1
+            _state["throttle_wait_s"] += wait
+    if wait > 0:
+        _tsleep(wait)
+    return wait
+
+
 def get(session_get, url: str, params: dict, **kw):
     """Metered GET with 429 back-off. `session_get` is requests.get (or a session's .get). Returns the last response;
     network errors propagate after being counted."""
     attempt, waited = 0, 0.0
     while True:
+        throttle()
         try:
             r = session_get(url, params=params, **kw)
         except Exception:
