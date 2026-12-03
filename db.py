@@ -38,6 +38,89 @@ _Session = sessionmaker(bind=_engine)
 Base = declarative_base()
 
 
+def _dispose_pool_after_fork():
+    """A forked child (gunicorn worker forked from a preloaded master) must not reuse the parent's pooled connections:
+    two processes on one socket corrupt both sessions. SQLAlchemy's documented fix: drop the inherited pool without
+    closing the parent's connections; the child opens its own."""
+    try:
+        _engine.dispose(close=False)
+    except TypeError:                     # SQLAlchemy < 1.4.33 has no close=: just forget the pool
+        _engine.pool = _engine.pool.recreate()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_dispose_pool_after_fork)
+
+
+# ── Cross-process job lock ────────────────────────────────────────────────────
+EOD_LOCK_KEY = 0x0F5D_E0D1            # pg advisory lock id for the EOD job (any constant unique to this app)
+
+
+def job_lock_held(key: int = EOD_LOCK_KEY) -> bool | None:
+    """Is the advisory lock held by any session (i.e. the job is running in some process)? None if unknown (SQLite,
+    DB error). A one-bigint advisory key shows in pg_locks as classid = high 32 bits, objid = low 32 bits, objsubid 1."""
+    if _engine.dialect.name != "postgresql":
+        return None
+    try:
+        with _engine.connect() as conn:
+            return bool(conn.execute(text(
+                """SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted
+                   AND classid = :hi AND objid = :lo AND objsubid = 1)"""),
+                {"hi": (key >> 32) & 0xFFFFFFFF, "lo": key & 0xFFFFFFFF}).scalar())
+    except Exception as exc:
+        logger.warning("advisory lock check failed: %s", exc)
+        return None
+
+
+class JobLock:
+    """Postgres session advisory lock held on its own connection for the length of a job, so the EOD can't run twice
+    at once even when two processes (a preloaded gunicorn master running the scheduler and a worker serving
+    /api/eod-run) each have their own in-process lock. Released on exit, or by Postgres if the process dies.
+    On SQLite (local runs, tests) it always succeeds (single process)."""
+
+    def __init__(self, key: int = EOD_LOCK_KEY):
+        self.key, self.conn, self.held = key, None, False
+
+    def acquire(self) -> bool:
+        if _engine.dialect.name != "postgresql":
+            self.held = True
+            return True
+        try:
+            self.conn = _engine.connect()
+            self.held = bool(self.conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": self.key}).scalar())
+            self.conn.commit()            # a session lock outlives the transaction; don't sit "idle in transaction"
+        except Exception as exc:          # DB trouble: don't block the job on the lock itself
+            logger.warning("advisory lock %s unavailable (%s): running without it", self.key, exc)
+            self.held = True
+            self._close()
+            return True
+        if not self.held:
+            self._close()
+        return self.held
+
+    def release(self):
+        if self.conn is not None and self.held:
+            try:
+                self.conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": self.key})
+                self.conn.commit()
+            except Exception as exc:          # drop the DB connection itself so Postgres releases the lock
+                logger.warning("advisory unlock %s failed (%s); invalidating the connection", self.key, exc)
+                try:
+                    self.conn.invalidate()
+                except Exception:
+                    pass
+        self.held = False
+        self._close()
+
+    def _close(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = None
+
+
 # ── Models ────────────────────────────────────────────────────────────────────
 
 class FundamentalsSnapshot(Base):

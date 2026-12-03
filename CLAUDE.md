@@ -34,6 +34,18 @@ is unthrottled unless a background job (e.g. `eod`) is running; then live_scan q
 Snapshot rows (`save_snapshot`, `save_technicals_snapshot`) and `/api/eod-status` use the New York trade date
 (`db.ny_today()`), not the container's UTC date.
 
+## Processes (insider-scanner #29, Dec 3 2026)
+Evidence suggests fund-scanner runs under gunicorn `--preload` (set in the Render dashboard, not render.yaml): the
+scheduler and its jobs (EOD) run in the **master**, and requests are served by a **forked worker** with a frozen copy of
+module state. So:
+- `fmp_meter` clears running jobs and recreates its locks in a forked child (`os.register_at_fork`); `db` drops the
+  inherited connection pool there; app.py resets `_EOD_STATE.running` and recreates `_eod_lock`. Before this, a ghost `startup` job throttled live scans in the worker.
+- The EOD holds a Postgres advisory lock (`db.JobLock`, key `EOD_LOCK_KEY`) for its whole run; `/api/eod-run` and
+  `/api/eod-status` (`running`, `process.eod_running_elsewhere`) see an EOD running in the other process.
+- `/api/eod-status` → `process`: `pid`, `scheduler_pid`, `scheduler_in_this_process` (+ a note when false: EOD state,
+  `jobs.next_run` and the meter's eod counts are copies from the fork; the EOD's log lines are authoritative).
+- Test: `tests/fork_safety_test.py` (real `os.fork`; the advisory lock against Postgres when `TEST_PG_URL` is set).
+
 ## Deploy check
 `GET /api/version` (public, no-store) returns `{service, commit, started_at}` (`RENDER_GIT_COMMIT`, process start).
 
