@@ -248,15 +248,40 @@ def get(session_get, url: str, params: dict, **kw):
         attempt += 1
 
 
+_PROC = {"pid": os.getpid(), "forked_at": None}
+
+
+def _after_fork_in_child():
+    """A forked child (e.g. a gunicorn worker forked from a preloaded master) inherits a copy of this module but none
+    of the parent's threads: jobs registered in `_active` are not running here, and a lock held by a parent thread at
+    fork time would stay locked forever. Clear the running jobs (else the throttle treats a ghost job as running and
+    slows live scans) and recreate the locks. Counts made before the fork stay (they are the parent's, up to the fork)."""
+    global _lock, _bucket_lock
+    _lock = threading.Lock()
+    _bucket_lock = threading.Lock()
+    _active.clear()
+    _label.set(None)
+    _PROC.update(pid=os.getpid(), forked_at=datetime.now(_NY).isoformat(timespec="seconds"))
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+
+
 def snapshot() -> dict:
     with _lock:
         _roll(_today())
         today = _summary(_state)
         running = sorted(_active)
         minutes = dict(sorted(_state["minutes"].items())[-120:])
-    return {"today": today, "previous_days": list(reversed(_history)), "running_jobs": running,
-            "recent_minutes": minutes,      # HH:MM (New York) -> calls: sum both apps per minute vs the shared 750/min
-            "note": "in memory since the last restart; New York dates"}
+    out = {"today": today, "previous_days": list(reversed(_history)), "running_jobs": running,
+           "recent_minutes": minutes,      # HH:MM (New York) -> calls: sum both apps per minute vs the shared 750/min
+           "note": "in memory since the last restart; New York dates", "pid": _PROC["pid"]}
+    if _PROC["forked_at"]:
+        out["forked_at"] = _PROC["forked_at"]
+        out["note"] += ("; this process was forked at forked_at: calls before then are the parent's, and jobs running "
+                        "in the parent (e.g. the scheduler's) are not counted here after it")
+    return out
 
 
 def roll():

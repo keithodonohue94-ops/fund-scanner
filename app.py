@@ -844,6 +844,18 @@ def _eod_job_run():
     if not _eod_lock.acquire(blocking=False):
         logger.info("EOD job already running — skipping")
         return
+    xlock = _db.JobLock()                 # cross-process: the scheduler's process and the request process (#29)
+    if not xlock.acquire():
+        _eod_lock.release()
+        logger.info("EOD job already running in another process (pid ≠ %d) — skipping", os.getpid())
+        return
+    try:
+        _eod_job_locked()
+    finally:
+        xlock.release()
+
+
+def _eod_job_locked():
     _EOD_STATE.update(running=True, started=_now(), finished=None, error=None, stage=None, stage_secs={},
                       duration_s=None, _stage_t0=None, _t0=time.monotonic())
     _eod_stage("starting")
@@ -1006,6 +1018,18 @@ _scheduler.add_job(fmp_meter.bound(_refresh_earnings_calendar, "calendar"), "cro
                    misfire_grace_time=6 * 3600, coalesce=True)
 
 
+def _process_info() -> dict:
+    """Which process answered and whether it runs the scheduler (#29). Under gunicorn --preload the scheduler and its
+    jobs run in the master and requests are served by a forked worker, which only has a frozen copy of _EOD_STATE and
+    of the jobs' next_run."""
+    here = os.getpid() == _SCHED_PID
+    out = {"pid": os.getpid(), "scheduler_pid": _SCHED_PID, "scheduler_in_this_process": here}
+    if not here:
+        out["note"] = ("served by a process forked from the scheduler's: EOD state, jobs.next_run and the FMP meter's "
+                       "eod counts are a copy from the fork, not live; the EOD's own log lines are authoritative")
+    return out
+
+
 @app.route("/api/eod-status")
 def eod_status():
     """Is the nightly persistence running, and what did it save today?"""
@@ -1015,13 +1039,20 @@ def eod_status():
         today_rows = {"error": str(exc)}
     jobs = [{"id": j.id, "next_run": j.next_run_time.isoformat() if j.next_run_time else None} for j in _scheduler.get_jobs()]
     st = {k: v for k, v in _EOD_STATE.items() if not k.startswith("_")}
-    return jsonify({**st, "jobs": jobs, "fundamentals_saved_today": today_rows, "fmp": fmp_meter.snapshot()})
+    proc = _process_info()
+    if not st["running"] and _db.job_lock_held():
+        st["running"] = True                 # an EOD holds the cross-process lock in another process (the scheduler's)
+        proc["eod_running_elsewhere"] = True
+    return jsonify({**st, "jobs": jobs, "fundamentals_saved_today": today_rows, "fmp": fmp_meter.snapshot(),
+                    "process": proc})
 
 
 @app.route("/api/eod-run", methods=["POST"])
 def eod_run():
     if _EOD_STATE["running"]:
         return jsonify({"status": "already running", **{k: v for k, v in _EOD_STATE.items() if not k.startswith("_")}})
+    if _db.job_lock_held():
+        return jsonify({"status": "already running", "process": {**_process_info(), "eod_running_elsewhere": True}})
     threading.Thread(target=fmp_meter.bound(_eod_job, "eod"), daemon=True).start()
     return jsonify({"status": "started"})
 
@@ -1935,6 +1966,7 @@ def _now():
 
 # Start background scheduler when module loads (works with gunicorn too)
 _bg_thread = threading.Thread(target=fmp_meter.bound(_startup_tasks, "startup"), daemon=True)
+_SCHED_PID = os.getpid()      # the process whose scheduler thread fires the jobs (a forked worker has none)
 _scheduler.start()
 _bg_thread.start()
 
