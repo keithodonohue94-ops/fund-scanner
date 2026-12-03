@@ -826,6 +826,21 @@ _price_backfill_lock = threading.Lock()
 _eod_lock = threading.Lock()
 
 
+def _reset_job_state_after_fork():
+    """A forked child (gunicorn worker under --preload) has none of the parent's threads: a job that was running in the
+    parent at fork time is not running here, and its in-process lock would stay locked forever. Whether an EOD runs in
+    the other process is answered by the advisory lock (db.job_lock_held)."""
+    global _eod_lock, _price_backfill_lock
+    _eod_lock = threading.Lock()
+    _price_backfill_lock = threading.Lock()
+    _EOD_STATE["running"] = False
+    _PRICE_BACKFILL_STATE["running"] = False
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_job_state_after_fork)
+
+
 def _eod_job():
     with fmp_meter.job("eod"):
         return _eod_job_run()

@@ -117,6 +117,18 @@ A._SCHED_PID = -1                                # as seen from a forked worker
 d = c.get("/api/eod-status", headers=hdr).get_json()
 assert d["process"]["scheduler_in_this_process"] is False and "forked" in d["process"]["note"]
 
+# a worker forked while the master's EOD runs must not inherit "running" or a forever-locked _eod_lock
+A._EOD_STATE["running"] = True
+assert A._eod_lock.acquire(blocking=False)
+pid = os.fork()
+if pid == 0:
+    ok = A._EOD_STATE["running"] is False and A._eod_lock.acquire(blocking=False)
+    os._exit(0 if ok else 1)
+_, status = os.waitpid(pid, 0)
+assert os.WEXITSTATUS(status) == 0, "EOD state not reset in the forked child"
+A._eod_lock.release()
+A._EOD_STATE["running"] = False
+
 ran = []
 A._eod_job_locked = lambda: ran.append(1)
 A._db.JobLock = type("Busy", (), {"acquire": lambda s: False, "release": lambda s: None})

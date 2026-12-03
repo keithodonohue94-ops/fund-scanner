@@ -88,6 +88,7 @@ class JobLock:
         try:
             self.conn = _engine.connect()
             self.held = bool(self.conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": self.key}).scalar())
+            self.conn.commit()            # a session lock outlives the transaction; don't sit "idle in transaction"
         except Exception as exc:          # DB trouble: don't block the job on the lock itself
             logger.warning("advisory lock %s unavailable (%s): running without it", self.key, exc)
             self.held = True
@@ -101,6 +102,7 @@ class JobLock:
         if self.conn is not None and self.held:
             try:
                 self.conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": self.key})
+                self.conn.commit()
             except Exception as exc:          # drop the DB connection itself so Postgres releases the lock
                 logger.warning("advisory unlock %s failed (%s); invalidating the connection", self.key, exc)
                 try:

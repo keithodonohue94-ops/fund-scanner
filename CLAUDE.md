@@ -39,7 +39,7 @@ Evidence suggests fund-scanner runs under gunicorn `--preload` (set in the Rende
 scheduler and its jobs (EOD) run in the **master**, and requests are served by a **forked worker** with a frozen copy of
 module state. So:
 - `fmp_meter` clears running jobs and recreates its locks in a forked child (`os.register_at_fork`); `db` drops the
-  inherited connection pool there. Before this, a ghost `startup` job throttled live scans in the worker.
+  inherited connection pool there; app.py resets `_EOD_STATE.running` and recreates `_eod_lock`. Before this, a ghost `startup` job throttled live scans in the worker.
 - The EOD holds a Postgres advisory lock (`db.JobLock`, key `EOD_LOCK_KEY`) for its whole run; `/api/eod-run` and
   `/api/eod-status` (`running`, `process.eod_running_elsewhere`) see an EOD running in the other process.
 - `/api/eod-status` → `process`: `pid`, `scheduler_pid`, `scheduler_in_this_process` (+ a note when false: EOD state,
