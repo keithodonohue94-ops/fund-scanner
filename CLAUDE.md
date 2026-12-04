@@ -26,7 +26,7 @@ migrations.
 - Secrets (FMP, Tradier `TRADIER_API_KEY`, `CF_API_TOKEN`, DB URL) live in env vars only.
 
 ## FMP meter (insider-scanner #29)
-`fmp_meter.py` is the same file as insider-scanner's (change both). `scanner._fmp_get` goes through it: counts by job
+`fmp_meter.py` is the same file as insider-scanner's and inst-scanner's (change all three; inst-scanner throttles at 120/min, so the three apps stay ≈720/min). `scanner._fmp_get` goes through it: counts by job
 (`eod`, `calendar`, `startup`, `live_scan`, `event_study`, `manual_backfill`, `earnings_backfill`, `route:<path>`) and endpoint, 429 back-off + 3 retries.
 Thread pools must wrap work with `fmp_meter.bound(fn)`. `GET /api/eod-status` → `fmp`, `duration_s`, `stage_secs`.
 Throttle: a per-process token bucket, `FMP_RATE_PER_MIN` (default 300/min, burst 10). Live work (requests, `live_scan`)
