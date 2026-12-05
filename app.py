@@ -1569,14 +1569,22 @@ def options_skew_stop():
 
 @app.route("/api/political-trades")
 def get_political_trades():
-    """GET /api/political-trades?tickers=AAPL,MSFT&limit=2000&trade_year=2024&disc_year=2024 — serves from DB."""
+    """GET /api/political-trades?tickers=AAPL,MSFT&limit=2000&trade_year=2024&disc_year=2024&since_date=2026-01-01 — serves from DB."""
     tickers_raw = request.args.get("tickers", "")
     tickers = set(t.strip().upper() for t in tickers_raw.split(",") if t.strip()) if tickers_raw else None
     limit = min(int(request.args.get("limit", 2000)), 20000)
     trade_year = request.args.get("trade_year") or None
     disc_year  = request.args.get("disc_year")  or None
+    # since_date=YYYY-MM-DD: disclosures on or after that date (insider-scanner #68: the Radar's rolling window, so
+    # early January still sees last autumn's disclosures). Anything else is a 400, not a silent unfiltered load.
+    since_date = request.args.get("since_date") or None
+    if since_date is not None:
+        try:
+            since_date = datetime.strptime(since_date, "%Y-%m-%d").date().isoformat()
+        except ValueError:
+            return jsonify({"error": "since_date must be YYYY-MM-DD"}), 400
     try:
-        data = _db.get_political_trades(tickers=tickers, limit=limit,
+        data = _db.get_political_trades(tickers=tickers, limit=limit, since_date=since_date,
                                         trade_year=trade_year, disc_year=disc_year)
         try:
             import legislators as _leg
