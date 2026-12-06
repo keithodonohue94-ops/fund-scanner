@@ -592,7 +592,7 @@ def start(since: str = "2012-01-01", auto: bool = False) -> dict:
 
 
 def auto_run(since: str = AUTO_SINCE) -> dict:
-    """Scheduled (fund-scanner, 03:30 ET): start the study when no completed run exists for the current definition.
+    """Scheduled (fund-scanner, 03:45 ET): start the study when no completed run exists for the current definition.
     Skips while one runs, while the EOD holds its lock, and after AUTO_MAX_ERRORS failed runs of this definition."""
     from sqlalchemy import text
     import db as _db
