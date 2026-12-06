@@ -17,6 +17,14 @@ migrations.
   `POST /api/eod-run` starts it by hand; `GET /api/eod-status` shows progress. insider-scanner's watchdog
   (16:50 / 19:00 ET) kicks `/api/eod-run` if no fundamentals were saved today.
 - `calendar` Sunday 18:00: earnings calendar refresh.
+- `event_study_auto` daily 03:45 (insider-scanner #7, Dec 6 2026): `pol_event_study.auto_run()` starts the political
+  event study (sample since `AUTO_SINCE` 2026-01-01 = Keith's composite test) only when no completed run exists for
+  the current study definition (`definition()`: hash of `STUDY_VERSION`, groups, thresholds, horizons, window; stored
+  in `event_study_runs.definition`). Otherwise a no-op. One run at a time (pg advisory lock `ES_LOCK_KEY`), not while
+  the EOD holds its lock, gives up after 3 failed runs of a definition; > 20% of tickers without history = error (retried). Loads disclosures from 45 days before the
+  sample only; each run stores `payload.resources` (RSS, FMP calls, runtime). Heavy when it runs (~1 FMP call per
+  ticker): don't merge fund-scanner 03:45–04:15 ET while a new definition's first run may be going. Change the study
+  (groups, thresholds) → bump `STUDY_VERSION` so it re-runs.
 
 ## Rules that bite here
 - Every `/api/` route needs the Osprey login token except `PUBLIC_PATHS` (`tests/auth_routes_test.py` enforces it).
