@@ -637,4 +637,12 @@ def latest() -> dict:
         except Exception:
             pass
     r["payload"] = json.loads(r["payload"]) if r.get("payload") else None
+    if r.get("status") != "ok":            # running / failed: keep the last completed result visible (#7 panel)
+        with _engine().begin() as c:
+            ok = c.execute(text("""SELECT id, started_at, finished_at, status, payload, definition FROM event_study_runs
+                                   WHERE study = 'political' AND status = 'ok' ORDER BY id DESC LIMIT 1""")).mappings().all()
+        if ok:
+            o = dict(ok[0])
+            o["payload"] = json.loads(o["payload"]) if o.get("payload") else None
+            r["last_ok"] = o
     return r
