@@ -1033,6 +1033,20 @@ _scheduler.add_job(fmp_meter.bound(_refresh_earnings_calendar, "calendar"), "cro
                    misfire_grace_time=6 * 3600, coalesce=True)
 
 
+def _event_study_auto():
+    """insider-scanner #7: run the political event study (Keith's composite sample, since 2026-01-01) once per study
+    definition, in the quiet overnight window. A no-op (one small DB read) once a completed run exists."""
+    try:
+        import pol_event_study as _es
+        logger.info("event study auto-run: %s", _es.auto_run())
+    except Exception:
+        logger.exception("event study auto-run failed")
+
+
+_scheduler.add_job(_event_study_auto, "cron", hour=3, minute=30, id="event_study_auto",
+                   misfire_grace_time=3600, coalesce=True, max_instances=1)
+
+
 def _process_info() -> dict:
     """Which process answered and whether it runs the scheduler (#29). Under gunicorn --preload the scheduler and its
     jobs run in the master and requests are served by a forked worker, which only has a frozen copy of _EOD_STATE and

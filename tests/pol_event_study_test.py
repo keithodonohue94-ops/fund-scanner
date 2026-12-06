@@ -73,4 +73,62 @@ S.CT_MIN_HOLDINGS = 1
 ct = S.calendar_time([e for e in ev if e.get("ret")], {k: S.month_end_closes(v) for k, v in CL.items()}, "buy")
 assert ct["1m"]["months"] >= 1 and ct["1m"]["monthly_vs_sector"]["mean"] > 0, ct["1m"]
 assert ct["12m"]["months"] > ct["1m"]["months"]
+
+# ── #7: into weakness and Keith's composite ─────────────────────────────────
+# a stock that fell ~25% from the prior year-end into a June trade: YTD <= -20% -> into weakness
+wd = [x for x in days if x <= "2021-12-31"]
+fall = {x: (100.0 if x <= "2020-12-31" else 100.0 * (0.998 ** (i - wd.index("2020-12-31")))) for i, x in enumerate(wd)}
+e = {"trade_date": "2021-06-15"}
+S.weakness(e, fall)
+assert e["pre_ytd"] is not None and e["pre_ytd"] <= -20 and e["into_weak"] is True, e
+# flat stock: not weak; no trade date or history starting after the anchors: unknown (None), never "weak"
+e2 = {"trade_date": "2021-06-15"}; S.weakness(e2, {x: 100.0 for x in wd})
+assert e2["into_weak"] is False and e2["pre_qtd"] == 0 and e2["pre_ytd"] == 0, e2
+e3 = {"trade_date": None}; S.weakness(e3, fall)
+assert e3["into_weak"] is None
+late = {x: v for x, v in fall.items() if x >= "2021-05-01"}
+e4 = {"trade_date": "2021-06-15"}; S.weakness(e4, late)
+assert e4["pre_ytd"] is None and e4["pre_qtd"] is None and e4["into_weak"] is None, e4   # anchors before history
+# QTD alone can make it weak: -10% since the quarter start (Mar 31), YTD only -10%
+qt = {x: (100.0 if x <= "2021-03-31" else 89.0) for x in wd}
+e5 = {"trade_date": "2021-05-03"}; S.weakness(e5, qt)
+assert e5["pre_qtd"] == -11.0 and e5["into_weak"] is True, e5
+# look-ahead: closes after the trade date never matter
+qt2 = dict(qt); qt2.update({x: 50.0 for x in wd if x > "2021-05-03"})
+e6 = {"trade_date": "2021-05-03"}; S.weakness(e6, qt2)
+assert e6 == e5, (e6, e5)
+
+base = {"side": "buy", "amount": 175000.5, "into_weak": True, "repeat": False, "cluster": True, "chamber": "House"}
+assert S.is_composite(base)
+assert not S.is_composite({**base, "amount": 75000.5})              # $50,001–$100,000 band: midpoint not > $100K
+assert not S.is_composite({**base, "amount": 100000})               # strictly above
+assert not S.is_composite({**base, "into_weak": None})              # unknown weakness never qualifies
+assert not S.is_composite({**base, "cluster": False})
+assert S.is_composite({**base, "cluster": False, "repeat": True})
+assert not S.is_composite({**base, "side": "sell"})
+assert S.GROUPS["Keith's composite, House"](base) and not S.GROUPS["Keith's composite, Senate"](base)
+
+# definition hash: stable, changes with the sample window and with a threshold
+d1 = S.definition("2026-01-01")
+assert d1 == S.definition("2026-01-01") and d1 != S.definition("2012-01-01")
+S.COMPOSITE_MIN = 100_001
+assert S.definition("2026-01-01") != d1
+S.COMPOSITE_MIN = 100_000
+
+# composite test: < 30 events -> insufficient evidence, counts by chamber, 6m only from complete windows
+mk = lambda n6, ch: {**base, "chamber": ch, "ret": {"disc": {"1m": {"vs_sector": 1.0}, "3m": {"vs_sector": 2.0},
+                                                             **({"6m": {"vs_sector": 3.0}} if n6 else {})}}}
+evs = [mk(True, "Senate")] * 3 + [mk(False, "House")] * 7
+ctst = S.composite_test(evs, {})
+assert ctst["events"] == 10 and ctst["events_by_chamber"] == {"Senate": 3, "House": 7}, ctst
+assert ctst["events_with_complete_6m"] == 3 and ctst["event_excess_vs_sector"]["1m"]["n"] == 10
+assert ctst["verdict"].startswith("insufficient evidence"), ctst
+assert not S.composite_test(evs * 3, {})["verdict"].startswith("insufficient")
+
+# the study payload carries the second pre-set test, the into-weakness coverage and the definition
+assert p["second_test"]["group"] == "Keith's composite" and "composite" in p and "into_weak_coverage" in p
+S.CT_MIN_HOLDINGS = 5                                               # (lowered above for the CT check)
+assert p["coverage"]["definition"] == S.definition("2020-01-01")
+assert "Keith's composite" in p["summary"] and "Keith's composite" in p["calendar_time"]
+assert S.trades_since("2026-01-01") == "2025-11-17" and S.trades_since("2012-01-01") is None
 print("POL EVENT STUDY OK")
