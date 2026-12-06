@@ -51,6 +51,8 @@ COMPOSITE_MIN_EVENTS = 30    # fewer events: "insufficient evidence", no verdict
 STUDY_VERSION = "2026-12-06.1"   # bump when GROUPS / thresholds / method change (part of the study definition hash)
 AUTO_SINCE = "2026-01-01"    # Keith (2026-11-30): every qualifying political buy disclosed since 2026-01-01
 AUTO_MAX_ERRORS = 3          # auto-run gives up on a definition after this many failed runs
+MAX_MISSING_SHARE = 0.20     # more tickers than this without history = FMP trouble: the run is an error (retried)
+MIN_MISSING_FOR_ERROR = 5    # ... once at least this many are missing (a tiny sample with one delisted name is fine)
 ES_LOCK_KEY = 0x0E5D_7001    # pg advisory lock: one event-study run at a time across processes
 
 STATE: dict = {"running": False}
@@ -157,8 +159,9 @@ def weakness(e: dict, closes: dict, dates: list | None = None) -> dict:
     dates = dates if dates is not None else sorted(closes)
     e["pre_qtd"] = e["pre_ytd"] = e["into_weak"] = None
     td = _d(e.get("trade_date"))
-    if not td or not dates:
-        return e
+    dd = _d(e.get("disc_date"))
+    if not td or not dates or (dd and td > dd):     # a trade dated after its disclosure is a data error: its close
+        return e                                    # would come after the follower's entry (look-ahead)
     p = _on_or_before(closes, dates, td.isoformat())
     q_start = date(td.year, ((td.month - 1) // 3) * 3 + 1, 1)
     for key, anchor in (("pre_qtd", q_start - timedelta(days=1)), ("pre_ytd", date(td.year - 1, 12, 31))):
@@ -325,9 +328,19 @@ def composite_test(priced: list, ct: dict) -> dict:
         "events_with_complete_6m": hz["6m"].get("n", 0),
         "event_excess_vs_sector": hz,
         "calendar_time_6m": six or None,
-        "verdict": (f"insufficient evidence ({n} events < {COMPOSITE_MIN_EVENTS})" if n < COMPOSITE_MIN_EVENTS else
-                    "no verdict rule beyond the numbers: judge the calendar-time 6m mean and its t (|t| >= 2 ~ 5%)"),
+        "rule": f">= {COMPOSITE_MIN_EVENTS} events, and the calendar-time 6m mean monthly excess vs sector > 0 with "
+                "t >= 2 = supported; otherwise not supported (set 2026-12-06, before the first run)",
+        "verdict": _composite_verdict(n, six),
     }
+
+
+def _composite_verdict(n: int, six: dict) -> str:
+    if n < COMPOSITE_MIN_EVENTS:
+        return f"insufficient evidence ({n} events < {COMPOSITE_MIN_EVENTS})"
+    m = (six or {}).get("monthly_vs_sector") or {}
+    if not m.get("n"):
+        return "insufficient evidence (no calendar-time months with enough holdings)"
+    return "supported" if (m.get("mean") or 0) > 0 and (m.get("t") or 0) >= 2 else "not supported"
 
 
 def summarise(events: list) -> dict:
@@ -391,6 +404,9 @@ def run_study(trades: list, fetch_closes, progress=None, since: str = "2012-01-0
         for e in evs:
             event_returns(e, c, bench)
         monthly[tk] = month_end_closes(c)
+    if len(missing) >= MIN_MISSING_FOR_ERROR and len(missing) / len(by_t) > MAX_MISSING_SHARE:
+        raise RuntimeError(f"{len(missing)} of {len(by_t)} tickers returned no price history (> "
+                           f"{MAX_MISSING_SHARE:.0%}): FMP trouble? Not stored as a result; retried next night")
     priced = [e for e in events if e.get("ret")]
     ct = {
         "all buys": calendar_time(priced, monthly, "buy"),
@@ -460,7 +476,9 @@ def ensure_table():
             c.execute(text("ALTER TABLE event_study_runs ADD COLUMN " +
                            ("IF NOT EXISTS " if eng.dialect.name == "postgresql" else "") + "definition TEXT"))
     except Exception:
-        pass                                     # SQLite: already there
+        if eng.dialect.name == "postgresql":     # IF NOT EXISTS can't fail for "already there": a real failure
+            raise
+        # SQLite: the column is already there
 
 
 def _update(run_id: int, **kw):

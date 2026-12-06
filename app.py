@@ -1043,7 +1043,7 @@ def _event_study_auto():
         logger.exception("event study auto-run failed")
 
 
-_scheduler.add_job(_event_study_auto, "cron", hour=3, minute=30, id="event_study_auto",
+_scheduler.add_job(_event_study_auto, "cron", hour=3, minute=45, id="event_study_auto",   # clear of 03:10 signal_evidence
                    misfire_grace_time=3600, coalesce=True, max_instances=1)
 
 

@@ -17,7 +17,7 @@ import scanner  # noqa: E402
 import pol_event_study as S  # noqa: E402
 
 _job = A._scheduler.get_job("event_study_auto")
-assert _job is not None and str(_job.trigger).startswith("cron[") and "hour='3', minute='30'" in str(_job.trigger), _job
+assert _job is not None and str(_job.trigger).startswith("cron[") and "hour='3', minute='45'" in str(_job.trigger), _job
 A._scheduler.shutdown(wait=False)
 
 s = D._Session()

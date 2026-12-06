@@ -93,6 +93,9 @@ assert e4["pre_ytd"] is None and e4["pre_qtd"] is None and e4["into_weak"] is No
 qt = {x: (100.0 if x <= "2021-03-31" else 89.0) for x in wd}
 e5 = {"trade_date": "2021-05-03"}; S.weakness(e5, qt)
 assert e5["pre_qtd"] == -11.0 and e5["into_weak"] is True, e5
+# a trade dated after its disclosure (data error): weakness unknown, never computed from a post-entry close
+e7 = {"trade_date": "2021-05-03", "disc_date": "2021-04-20"}; S.weakness(e7, qt)
+assert e7["into_weak"] is None and e7["pre_qtd"] is None, e7
 # look-ahead: closes after the trade date never matter
 qt2 = dict(qt); qt2.update({x: 50.0 for x in wd if x > "2021-05-03"})
 e6 = {"trade_date": "2021-05-03"}; S.weakness(e6, qt2)
@@ -123,7 +126,20 @@ ctst = S.composite_test(evs, {})
 assert ctst["events"] == 10 and ctst["events_by_chamber"] == {"Senate": 3, "House": 7}, ctst
 assert ctst["events_with_complete_6m"] == 3 and ctst["event_excess_vs_sector"]["1m"]["n"] == 10
 assert ctst["verdict"].startswith("insufficient evidence"), ctst
-assert not S.composite_test(evs * 3, {})["verdict"].startswith("insufficient")
+assert S.composite_test(evs * 3, {})["verdict"].startswith("insufficient evidence (no calendar-time")
+six = lambda mean, t: {"6m": {"monthly_vs_sector": {"n": 20, "mean": mean, "t": t}}}
+assert S.composite_test(evs * 3, six(0.8, 2.3))["verdict"] == "supported"
+assert S.composite_test(evs * 3, six(0.8, 1.5))["verdict"] == "not supported"
+assert S.composite_test(evs * 3, six(-0.5, -2.5))["verdict"] == "not supported"
+assert S.composite_test(evs, six(0.8, 2.3))["verdict"].startswith("insufficient evidence (10 events")
+# FMP trouble: most tickers without history -> error (retried), never an "ok" study on a thin sample
+S.MIN_MISSING_FOR_ERROR = 1
+try:
+    S.run_study(trades, lambda sym, st: {} if sym in ("AAA", "BBB") else fetch(sym, st), since="2020-01-01")
+    raise AssertionError("expected an error")
+except RuntimeError as ex:
+    assert "no price history" in str(ex), ex
+S.MIN_MISSING_FOR_ERROR = 5
 
 # the study payload carries the second pre-set test, the into-weakness coverage and the definition
 assert p["second_test"]["group"] == "Keith's composite" and "composite" in p and "into_weak_coverage" in p
