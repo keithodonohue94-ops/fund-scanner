@@ -86,6 +86,9 @@ for _ in range(S.AUTO_MAX_ERRORS):
     assert S.auto_run()["status"] == "started"
     wait()
     assert S.latest()["status"] == "error"
+_l = S.latest()                                                             # newest row failed: the last good
+assert _l["status"] == "error" and _l["last_ok"]["status"] == "ok" and _l["last_ok"]["payload"]["composite"], _l.keys()
+assert "last_ok" not in L                                                   # (absent when the newest is ok)
 r3 = S.auto_run()
 assert r3["status"] == "skipped" and "failed runs" in r3["why"], r3
 print("EVENT STUDY AUTO-RUN OK")
