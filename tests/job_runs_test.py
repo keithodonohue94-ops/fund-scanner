@@ -63,8 +63,25 @@ assert act == {"eod": 1, "calendar": 0}, act
 
 # no database: nothing recorded, jobs still run
 J._ready = False
-assert J.run_tracked("eod", lambda: 5) == 5
-J._ready = True
+J._last_try = __import__("time").monotonic()            # just failed: not retried yet
+n0 = len(rows())
+assert J.run_tracked("eod", lambda: 5) == 5 and len(rows()) == n0
+# a setup that failed at boot (DB down) is retried lazily after RETRY_S: tracking comes back without a restart
+J._last_try -= J.RETRY_S + 1
+assert J.run_tracked("eod", lambda: 6) == 6 and J._ready and len(rows()) == n0 + 1
+
+# a running job stamps heartbeat_at (osprey-markets calls a run with a stale heartbeat killed)
+import threading, time  # noqa: E402
+J.HEARTBEAT_S = 0.05
+gate = threading.Event()
+th = threading.Thread(target=J.run_tracked, args=("calendar", lambda: gate.wait(5)))
+th.start()
+time.sleep(0.3)
+hb = sqlite3.connect(DBF).execute("SELECT started_at, heartbeat_at, status FROM job_runs ORDER BY id DESC LIMIT 1").fetchone()
+assert hb[2] == "running" and hb[1], hb
+gate.set(); th.join()
+assert sqlite3.connect(DBF).execute("SELECT status FROM job_runs ORDER BY id DESC LIMIT 1").fetchone()[0] == "ok"
+J.HEARTBEAT_S = 300
 
 # the app: scheduled jobs are wrapped, the scheduler's process recorded a start + its schedules, eod-status reads the DB
 import app as A  # noqa: E402
@@ -77,6 +94,7 @@ assert {"eod", "calendar", "event_study_auto"} <= names, names
 assert A._eod_job_run.__code__ and "skipped" in open(os.path.join(ROOT, "app.py")).read()
 c = A.app.test_client()
 st = c.get("/api/eod-status", headers={"Authorization": f"Bearer {A._VALID_TOKEN}"}).get_json()
-assert st["last_ok_source"] == "job_runs" and st["last_ok"] == R[1]["finished_at"], st
-assert st["last_run"]["status"] == "error" and "eod" in st["job_runs"], st["last_run"]
+want = J.last_runs(["eod"])["eod"]
+assert st["last_ok_source"] == "job_runs" and st["last_ok"] == want["last_ok"], st
+assert st["last_run"] == want["last"] and "eod" in st["job_runs"], st["last_run"]
 print("JOB RUNS OK")
