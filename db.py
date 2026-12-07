@@ -52,6 +52,15 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_dispose_pool_after_fork)
 
 
+def raw_connection():
+    """A DB-API connection from the engine's pool (job_runs.py, insider-scanner #82); close() returns it to the pool."""
+    return _engine.raw_connection()
+
+
+def is_postgres() -> bool:
+    return _engine.dialect.name == "postgresql"
+
+
 # ── Cross-process job lock ────────────────────────────────────────────────────
 EOD_LOCK_KEY = 0x0F5D_E0D1            # pg advisory lock id for the EOD job (any constant unique to this app)
 

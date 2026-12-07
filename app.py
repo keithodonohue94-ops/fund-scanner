@@ -64,6 +64,7 @@ def _get_universes():
 UNIVERSES = _get_universes()
 import db as _db
 import fmp_meter
+import job_runs   # insider-scanner #82: one job_runs row per scheduled run (shared osprey-db)
 
 def _resolve_universe_tickers(universe_key: str) -> list:
     """Resolve tickers for a universe key from the shared DB (single source of truth)."""
@@ -858,12 +859,12 @@ def _eod_stage(name: str):
 def _eod_job_run():
     if not _eod_lock.acquire(blocking=False):
         logger.info("EOD job already running — skipping")
-        return
+        return {"status": "skipped", "reason": "an EOD is already running in this process"}
     xlock = _db.JobLock()                 # cross-process: the scheduler's process and the request process (#29)
     if not xlock.acquire():
         _eod_lock.release()
         logger.info("EOD job already running in another process (pid ≠ %d) — skipping", os.getpid())
-        return
+        return {"status": "skipped", "reason": "an EOD is already running in another process"}
     try:
         _eod_job_locked()
     finally:
@@ -1020,16 +1021,16 @@ def _startup_tasks():
         now_et = datetime.now(ZoneInfo("America/New_York"))
         if now_et.weekday() < 5 and (now_et.hour, now_et.minute) >= (16, 20) and not _db.has_snapshot_for(now_et.date()):
             logger.info("Startup catch-up: no fundamentals snapshot for %s — running EOD now", now_et.date())
-            _eod_job()
+            job_runs.run_tracked("eod_catchup", _eod_job)
     except Exception as exc:
         logger.error("Startup catch-up check failed: %s", exc)
     logger.info("Startup complete.")
 
 
 _scheduler = BackgroundScheduler(timezone="America/New_York")
-_scheduler.add_job(_eod_job, "cron", day_of_week="mon-fri", hour=16, minute=20, id="eod",
+_scheduler.add_job(job_runs.tracked("eod", _eod_job), "cron", day_of_week="mon-fri", hour=16, minute=20, id="eod",
                    misfire_grace_time=6 * 3600, coalesce=True, max_instances=1)
-_scheduler.add_job(fmp_meter.bound(_refresh_earnings_calendar, "calendar"), "cron", day_of_week="sun", hour=18, minute=0, id="calendar",
+_scheduler.add_job(job_runs.tracked("calendar", fmp_meter.bound(_refresh_earnings_calendar, "calendar")), "cron", day_of_week="sun", hour=18, minute=0, id="calendar",
                    misfire_grace_time=6 * 3600, coalesce=True)
 
 
@@ -1038,12 +1039,14 @@ def _event_study_auto():
     definition, in the quiet overnight window. A no-op (one small DB read) once a completed run exists."""
     try:
         import pol_event_study as _es
-        logger.info("event study auto-run: %s", _es.auto_run())
+        res = _es.auto_run()
+        logger.info("event study auto-run: %s", res)
+        return res          # {"status": "skipped", "why": …} is recorded as skipped (#82)
     except Exception:
         logger.exception("event study auto-run failed")
 
 
-_scheduler.add_job(_event_study_auto, "cron", hour=3, minute=45, id="event_study_auto",   # clear of 03:10 signal_evidence
+_scheduler.add_job(job_runs.tracked("event_study_auto", _event_study_auto), "cron", hour=3, minute=45, id="event_study_auto",   # clear of 03:10 signal_evidence
                    misfire_grace_time=3600, coalesce=True, max_instances=1)
 
 
@@ -1069,11 +1072,20 @@ def eod_status():
     jobs = [{"id": j.id, "next_run": j.next_run_time.isoformat() if j.next_run_time else None} for j in _scheduler.get_jobs()]
     st = {k: v for k, v in _EOD_STATE.items() if not k.startswith("_")}
     proc = _process_info()
+    # #82: last run / last ok from job_runs (the DB), not this process's copy (a forked worker has a frozen one)
+    runs = job_runs.last_runs(["eod", "eod_manual", "eod_catchup", "calendar", "event_study_auto"])
+    if isinstance(runs, dict) and "error" not in runs:
+        eods = [r for k, r in runs.items() if k.startswith("eod_") or k == "eod"]
+        oks = [r["last_ok"] for r in eods if r["last_ok"]]
+        lasts = [r["last"] for r in eods if r["last"]]
+        st["last_ok"] = max(oks) if oks else None
+        st["last_run"] = max(lasts, key=lambda r: r["started_at"]) if lasts else None
+        st["last_ok_source"] = "job_runs"
     if not st["running"] and _db.job_lock_held():
         st["running"] = True                 # an EOD holds the cross-process lock in another process (the scheduler's)
         proc["eod_running_elsewhere"] = True
     return jsonify({**st, "jobs": jobs, "fundamentals_saved_today": today_rows, "fmp": fmp_meter.snapshot(),
-                    "process": proc})
+                    "process": proc, "job_runs": runs})
 
 
 @app.route("/api/eod-run", methods=["POST"])
@@ -1082,7 +1094,7 @@ def eod_run():
         return jsonify({"status": "already running", **{k: v for k, v in _EOD_STATE.items() if not k.startswith("_")}})
     if _db.job_lock_held():
         return jsonify({"status": "already running", "process": {**_process_info(), "eod_running_elsewhere": True}})
-    threading.Thread(target=fmp_meter.bound(_eod_job, "eod"), daemon=True).start()
+    threading.Thread(target=fmp_meter.bound(job_runs.tracked("eod_manual", _eod_job), "eod"), daemon=True).start()
     return jsonify({"status": "started"})
 
 
@@ -2004,6 +2016,11 @@ def _now():
 # Start background scheduler when module loads (works with gunicorn too)
 _bg_thread = threading.Thread(target=fmp_meter.bound(_startup_tasks, "startup"), daemon=True)
 _SCHED_PID = os.getpid()      # the process whose scheduler thread fires the jobs (a forked worker has none)
+# #82: runs, process starts and schedules go to job_runs / job_schedules in osprey-db, where osprey-markets' hourly
+# job_check marks killed / missed runs and emails failures. Only the process that runs the scheduler records a start.
+if job_runs.configure("fund-scanner", _db.raw_connection, _db.is_postgres()):
+    job_runs.record_startup()
+    job_runs.register_schedules(_scheduler)
 _scheduler.start()
 _bg_thread.start()
 
