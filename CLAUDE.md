@@ -59,6 +59,8 @@ module state. So:
   `/api/eod-status` (`running`, `process.eod_running_elsewhere`) see an EOD running in the other process.
 - `/api/eod-status` → `process`: `pid`, `scheduler_pid`, `scheduler_in_this_process` (+ a note when false: EOD state,
   `jobs.next_run` and the meter's eod counts are copies from the fork; the EOD's log lines are authoritative).
+  Since insider-scanner #82, `last_ok` / `last_run` come from the shared `job_runs` table (`last_ok_source: "job_runs"`,
+  plus `job_runs` per job), so they are true in either process.
 - Test: `tests/fork_safety_test.py` (real `os.fork`; the advisory lock against Postgres when `TEST_PG_URL` is set).
 
 ## Deploy check
