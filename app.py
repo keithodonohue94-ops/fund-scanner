@@ -2021,6 +2021,9 @@ _SCHED_PID = os.getpid()      # the process whose scheduler thread fires the job
 if job_runs.configure("fund-scanner", _db.raw_connection, _db.is_postgres()):
     job_runs.record_startup()
     job_runs.register_schedules(_scheduler)
+# #29: daily FMP totals per process go to fmp_daily (osprey-db), so a weekday's total survives deploys. A forked worker
+# inherits this and writes its own row (its counts start at the fork).
+fmp_meter.persist_to("fund-scanner", _db.raw_connection, _db.is_postgres())
 _scheduler.start()
 _bg_thread.start()
 

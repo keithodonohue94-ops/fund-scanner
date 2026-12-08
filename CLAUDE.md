@@ -43,7 +43,7 @@ migrations.
 ## FMP meter (insider-scanner #29)
 `fmp_meter.py` is the same file as insider-scanner's and inst-scanner's (change all three; inst-scanner throttles at 120/min, so the three apps stay ≈720/min). `scanner._fmp_get` goes through it: counts by job
 (`eod`, `calendar`, `startup`, `live_scan`, `event_study`, `manual_backfill`, `earnings_backfill`, `route:<path>`) and endpoint, 429 back-off + 3 retries.
-Thread pools must wrap work with `fmp_meter.bound(fn)`. `GET /api/eod-status` → `fmp`, `duration_s`, `stage_secs`.
+Thread pools must wrap work with `fmp_meter.bound(fn)`. Daily totals per process are persisted to `fmp_daily` (`fmp_meter.persist_to` in app.py; read on osprey-markets `/api/jobs/status` → `fmp.history`; insider-scanner #29, Dec 8 2026). `GET /api/eod-status` → `fmp`, `duration_s`, `stage_secs`.
 Throttle: a per-process token bucket, `FMP_RATE_PER_MIN` (default 300/min, burst 10). Live work (requests, `live_scan`)
 is unthrottled unless a background job (e.g. `eod`) is running; then live_scan queues and a request waits ≤2 s.
 Snapshot rows (`save_snapshot`, `save_technicals_snapshot`) and `/api/eod-status` use the New York trade date
@@ -59,6 +59,9 @@ module state. So:
   `/api/eod-status` (`running`, `process.eod_running_elsewhere`) see an EOD running in the other process.
 - `/api/eod-status` → `process`: `pid`, `scheduler_pid`, `scheduler_in_this_process` (+ a note when false: EOD state,
   `jobs.next_run` and the meter's eod counts are copies from the fork; the EOD's log lines are authoritative).
+  Since insider-scanner #29 (Dec 8 2026) a forked worker's meter counts from zero at the fork, so the worker's
+  `/api/eod-status` → `fmp` shows only its own calls; each process persists its own `fmp_daily` row (test in insider-scanner
+  `tests/fmp_daily_test.py`).
   Since insider-scanner #82, `last_ok` / `last_run` come from the shared `job_runs` table (`last_ok_source: "job_runs"`,
   plus `job_runs` per job), so they are true in either process.
 - Test: `tests/fork_safety_test.py` (real `os.fork`; the advisory lock against Postgres when `TEST_PG_URL` is set).
