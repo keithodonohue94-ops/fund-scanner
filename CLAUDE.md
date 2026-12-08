@@ -13,6 +13,13 @@ Postgres DB (osprey-db). `db.py` holds the models and the idempotent `ALTER TABL
 migrations.
 
 ## Scheduled jobs (APScheduler, America/New_York) — merging to main redeploys and kills a running job
+- Tracking (insider-scanner #82): every job is wrapped by `job_runs.tracked(id, fn)` (`job_runs.py`, the SAME file
+  as inst-scanner's): one `job_runs` row per run in osprey-db with `service = 'fund-scanner'` (ok / error / skipped;
+  error = raised, returned `{"status": "error"}` or logged at ERROR from the job's thread), a `_startup` row from the
+  scheduler's process and the cron schedules in `job_schedules`. osprey-markets' hourly `job_check` marks killed /
+  missed runs and emails failures; its `/api/jobs/status` → `services.fund-scanner`. By hand: `eod_manual`
+  (`/api/eod-run`), `eod_catchup` (startup catch-up). A new scheduled job: wrap it with `job_runs.tracked`.
+  `/api/eod-status` `last_ok` / `last_run` come from these rows (not the fork's copy). Test: `tests/job_runs_test.py`.
 - `eod` 16:20 Mon–Fri: `_eod_job` persists the day's scans, then purges the Cloudflare cache (`CF_API_TOKEN` env var).
   `POST /api/eod-run` starts it by hand; `GET /api/eod-status` shows progress. insider-scanner's watchdog
   (16:50 / 19:00 ET) kicks `/api/eod-run` if no fundamentals were saved today.
@@ -52,6 +59,8 @@ module state. So:
   `/api/eod-status` (`running`, `process.eod_running_elsewhere`) see an EOD running in the other process.
 - `/api/eod-status` → `process`: `pid`, `scheduler_pid`, `scheduler_in_this_process` (+ a note when false: EOD state,
   `jobs.next_run` and the meter's eod counts are copies from the fork; the EOD's log lines are authoritative).
+  Since insider-scanner #82, `last_ok` / `last_run` come from the shared `job_runs` table (`last_ok_source: "job_runs"`,
+  plus `job_runs` per job), so they are true in either process.
 - Test: `tests/fork_safety_test.py` (real `os.fork`; the advisory lock against Postgres when `TEST_PG_URL` is set).
 
 ## Deploy check
