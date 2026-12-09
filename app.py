@@ -107,6 +107,7 @@ PUBLIC_PATHS = frozenset({"/api/health", "/api/ticker-sectors", "/api/version"})
 AGENT_READ_PATHS = frozenset({
     "/api/eod-status",                       # nightly job status
     "/api/political-trades/event-study",     # latest event-study run (results only)
+    "/api/insider/event-study",              # latest insider event-study run (results only; insider-scanner #12)
 })
 _AGENT_KEY_MIN_LEN = 16
 
@@ -1036,11 +1037,17 @@ _scheduler.add_job(job_runs.tracked("calendar", fmp_meter.bound(_refresh_earning
 
 def _event_study_auto():
     """insider-scanner #7: run the political event study (Keith's composite sample, since 2026-01-01) once per study
-    definition, in the quiet overnight window. A no-op (one small DB read) once a completed run exists."""
+    definition, in the quiet overnight window. When it has nothing to do, the insider study (#12) runs once per its
+    definition instead (same lock: one study at a time). A no-op (small DB reads) once both have completed runs."""
     try:
         import pol_event_study as _es
         res = _es.auto_run()
         logger.info("event study auto-run: %s", res)
+        if res.get("status") == "skipped" and str(res.get("why", "")).startswith("already done"):
+            # political study has nothing to do: the insider study (#12) gets the slot, one study at a time
+            import insider_event_study as _ies
+            res = _ies.auto_run()
+            logger.info("insider event study auto-run: %s", res)
         return res          # {"status": "skipped", "why": …} is recorded as skipped (#82)
     except Exception:
         logger.exception("event study auto-run failed")
@@ -1645,6 +1652,29 @@ def political_event_study_run():
         return jsonify(_es.start(since=request.args.get("since") or "2012-01-01"))
     except Exception as exc:
         logger.error("event study start error: %s", exc)
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/insider/event-study", methods=["GET"])
+def insider_event_study_latest():
+    """GET /api/insider/event-study — latest insider event-study run (insider-scanner #12): status, results."""
+    try:
+        import insider_event_study as _ies
+        return jsonify(_ies.latest())
+    except Exception as exc:
+        logger.error("insider event study read error: %s", exc)
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/insider/event-study/run", methods=["POST"])
+def insider_event_study_run():
+    """POST /api/insider/event-study/run — start the insider event study in the background (one FMP history call per
+    ticker with a purchase). Normally started by event_study_auto at 03:45 ET."""
+    try:
+        import insider_event_study as _ies
+        return jsonify(_ies.start(since=request.args.get("since") or _ies.AUTO_SINCE))
+    except Exception as exc:
+        logger.error("insider event study start error: %s", exc)
         return jsonify({"error": str(exc)}), 500
 
 
