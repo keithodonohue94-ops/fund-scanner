@@ -32,6 +32,15 @@ migrations.
   sample only; each run stores `payload.resources` (RSS, FMP calls, runtime). Heavy when it runs (~1 FMP call per
   ticker): don't merge fund-scanner 03:45–04:15 ET while a new definition's first run may be going. Change the study
   (groups, thresholds) → bump `STUDY_VERSION` so it re-runs.
+- Insider event study (insider-scanner #12, Dec 9 2026): `insider_event_study.py` on the political study's harness
+  (`pol_event_study.price_events`, `event_returns`, `calendar_time`, `holm`). Open-market purchases from the shared
+  `form4_transactions` (written by insider-scanner), one event per (ticker, filing date), entry after the filing date;
+  groups = role, size, conviction, cluster, into weakness, 10b5-1, director-fee pattern; signal flags use the Radar's
+  row filter (no 10b5-1, no director-fee pattern, point in time); 40-min cap; pre-set primary test = the Radar's insider signal,
+  calendar-time 6m vs sector (>= 30 events, mean > 0, t >= 2); Holm-adjusted p (Student t) for the rest. Runs inside
+  `event_study_auto` (03:45) only when the political study is done (or gave up); same lock (one study at a time), once per
+  definition (`STUDY_VERSION`). Read: `GET /api/insider/event-study` (agent-key allowlisted); by hand: `POST
+  /api/insider/event-study/run`. Test: `tests/insider_event_study_test.py`.
 
 ## Rules that bite here
 - Every `/api/` route needs the Osprey login token except `PUBLIC_PATHS` (`tests/auth_routes_test.py` enforces it).

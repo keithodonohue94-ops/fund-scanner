@@ -371,10 +371,16 @@ def by_year(events: list, horizon: str = "6m") -> dict:
 
 
 # ── the job ───────────────────────────────────────────────────────────────────
-def run_study(trades: list, fetch_closes, progress=None, since: str = "2012-01-01") -> dict:
-    """trades: cleaned API rows. fetch_closes(symbol, start) -> {date: close}. Fetches one ticker at a time and keeps
-    only month-end closes, so memory stays small."""
-    events = [e for e in build_events(trades) if e["disc_date"] >= since]
+class RunCapExceeded(RuntimeError):
+    """Raised by a fetch_closes that hit its run-time cap: stops price_events (never read as one ticker's missing
+    history), so a cut-short sample is never stored as a result."""
+
+
+def price_events(events: list, fetch_closes, since: str, progress=None, anchor=None) -> tuple:
+    """Harness (#12): price every event (event_returns) one ticker at a time, keeping only month-end closes, so memory
+    stays small. fetch_closes(symbol, start) -> {date: close}. anchor(event) -> the earliest date whose closes the
+    event needs (default: its trade or disclosure date). Returns (monthly, missing tickers, tickers). Raises when SPY
+    has no history or too many tickers have none (FMP trouble: not a result)."""
     syms = ["SPY", *sorted(set(SECTOR_ETF.values()))]
     bench, monthly = {}, {}
     for s in syms:
@@ -384,6 +390,7 @@ def run_study(trades: list, fetch_closes, progress=None, since: str = "2012-01-0
             monthly[s] = month_end_closes(c)
     if "SPY" not in bench:
         raise RuntimeError("no SPY history — check the FMP key")
+    anchor = anchor or (lambda e: _d(e.get("trade_date") or e["disc_date"]) or _d(e["disc_date"]))
     by_t: dict = {}
     for e in events:
         by_t.setdefault(e["ticker"], []).append(e)
@@ -391,10 +398,12 @@ def run_study(trades: list, fetch_closes, progress=None, since: str = "2012-01-0
     for i, (tk, evs) in enumerate(sorted(by_t.items())):
         if progress and i % 25 == 0:
             progress(i, len(by_t))
-        first = min(_d(e.get("trade_date") or e["disc_date"]) or _d(e["disc_date"]) for e in evs)
+        first = min(anchor(e) for e in evs)
         start = (date(first.year - 1, 12, 31) - timedelta(days=10)).isoformat()   # YTD anchor for into_weak
         try:
             c = fetch_closes(tk, start)
+        except RunCapExceeded:
+            raise
         except Exception as ex:
             log.warning("event study %s: %s", tk, ex)
             c = {}
@@ -407,6 +416,42 @@ def run_study(trades: list, fetch_closes, progress=None, since: str = "2012-01-0
     if len(missing) >= MIN_MISSING_FOR_ERROR and len(missing) / len(by_t) > MAX_MISSING_SHARE:
         raise RuntimeError(f"{len(missing)} of {len(by_t)} tickers returned no price history (> "
                            f"{MAX_MISSING_SHARE:.0%}): FMP trouble? Not stored as a result; retried next night")
+    return monthly, missing, by_t
+
+
+def holm(pvals: dict) -> dict:
+    """Holm-Bonferroni step-down adjustment of {name: p} (None kept as None): controls the chance of any false
+    'significant' group across the whole family of tests."""
+    items = sorted(((p, k) for k, p in pvals.items() if p is not None))
+    m, out, run = len(items), {k: None for k in pvals}, 0.0
+    for i, (p, k) in enumerate(items):
+        run = max(run, min(1.0, (m - i) * p))
+        out[k] = round(run, 4)
+    return out
+
+
+def p_one_sided(t, n=None) -> float | None:
+    """P(mean <= 0) from a t statistic: Student t with n - 1 df when n is given (a short calendar-time series), else
+    the normal approximation. Numerical (Simpson on the t density), no scipy."""
+    if t is None:
+        return None
+    if not n or n < 3:
+        return round(0.5 * math.erfc(t / math.sqrt(2)), 4)
+    df = n - 1
+    c = math.exp(math.lgamma((df + 1) / 2) - math.lgamma(df / 2)) / math.sqrt(df * math.pi)
+    f = lambda x: c * (1 + x * x / df) ** (-(df + 1) / 2)
+    a, k = abs(t), 400
+    h = a / k
+    area = (f(0) + f(a) + sum((4 if i % 2 else 2) * f(i * h) for i in range(1, k))) * h / 3 if a else 0.0
+    tail = max(0.0, 0.5 - area)
+    return round(tail if t >= 0 else 1 - tail, 4)
+
+
+def run_study(trades: list, fetch_closes, progress=None, since: str = "2012-01-01") -> dict:
+    """trades: cleaned API rows. fetch_closes(symbol, start) -> {date: close}. Fetches one ticker at a time and keeps
+    only month-end closes, so memory stays small."""
+    events = [e for e in build_events(trades) if e["disc_date"] >= since]
+    monthly, missing, by_t = price_events(events, fetch_closes, since, progress)
     priced = [e for e in events if e.get("ret")]
     ct = {
         "all buys": calendar_time(priced, monthly, "buy"),
