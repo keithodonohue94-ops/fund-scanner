@@ -423,11 +423,21 @@ def holm(pvals: dict) -> dict:
     return out
 
 
-def p_one_sided(t) -> float | None:
-    """P(mean <= 0) from a t statistic, normal approximation (calendar-time series are dozens of months)."""
+def p_one_sided(t, n=None) -> float | None:
+    """P(mean <= 0) from a t statistic: Student t with n - 1 df when n is given (a short calendar-time series), else
+    the normal approximation. Numerical (Simpson on the t density), no scipy."""
     if t is None:
         return None
-    return round(0.5 * math.erfc(t / math.sqrt(2)), 4)
+    if not n or n < 3:
+        return round(0.5 * math.erfc(t / math.sqrt(2)), 4)
+    df = n - 1
+    c = math.exp(math.lgamma((df + 1) / 2) - math.lgamma(df / 2)) / math.sqrt(df * math.pi)
+    f = lambda x: c * (1 + x * x / df) ** (-(df + 1) / 2)
+    a, k = abs(t), 400
+    h = a / k
+    area = (f(0) + f(a) + sum((4 if i % 2 else 2) * f(i * h) for i in range(1, k))) * h / 3 if a else 0.0
+    tail = max(0.0, 0.5 - area)
+    return round(tail if t >= 0 else 1 - tail, 4)
 
 
 def run_study(trades: list, fetch_closes, progress=None, since: str = "2012-01-01") -> dict:

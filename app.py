@@ -1043,8 +1043,9 @@ def _event_study_auto():
         import pol_event_study as _es
         res = _es.auto_run()
         logger.info("event study auto-run: %s", res)
-        if res.get("status") == "skipped" and str(res.get("why", "")).startswith("already done"):
-            # political study has nothing to do: the insider study (#12) gets the slot, one study at a time
+        why = str(res.get("why", ""))
+        if res.get("status") == "skipped" and (why.startswith("already done") or why.endswith("failed runs for this definition")):
+            # political study done (or given up): the insider study (#12) gets the slot, one study at a time
             import insider_event_study as _ies
             res = _ies.auto_run()
             logger.info("insider event study auto-run: %s", res)

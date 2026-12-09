@@ -48,9 +48,14 @@ CLUSTER_DAYS, CLUSTER_MIN = 14, 3  # = radar_engine.ins_compute
 CONV_PCT = 25.0                    # holding_pct_change >= this (or a new position), officers only
 LARGE_K = 1000.0                   # value_k >= this ($1M), not a 10% owner
 WEAK_MIN_K = 100.0                 # weak_q: into weakness AND >= $100K, not a 10% owner
+MAX_RUNTIME_S = 40 * 60            # stop (error, retried next night) so a slow FMP night can't run past ~04:30 ET
 MIN_EVENTS = 30                    # primary test: fewer events = insufficient evidence
 INFORMED = ("C-Suite", "Officer")
 TIER_RANK = {"C-Suite": 4, "Officer": 3, "Director": 2, "10% Owner": 1}
+# = insider-scanner main._tag_comp_pattern (director fees paid in stock): the Radar drops these rows, and 10b5-1
+# planned ones, before computing any insider flag; the study's signal flags do the same (#12 review)
+COMP_MIN_DIRECTORS, COMP_MAX_VALUE_K, COMP_MAX_PCT = 3, 100.0, 2.0
+COMP_QE_BEFORE, COMP_QE_AFTER = 7, 15
 _CSUITE_RE = re.compile(          # = insider-scanner main._CSUITE_RE (rows stored before insider_tier existed)
     r"\bchief\b|\b(ceo|cfo|coo|cto|cio|cao|cmo|clo|cso)\b|(?<!vice )(?<!vice-)\bpresident\b|\bchair", re.I)
 
@@ -75,6 +80,51 @@ def tier_of(role: str | None) -> str:
     if ten_pct:
         return "10% Owner"
     return "Other"
+
+
+def _near_quarter_end(d: str) -> bool:
+    """= insider-scanner main._near_quarter_end."""
+    dt = P._d(d)
+    if not dt:
+        return False
+    for y in (dt.year - 1, dt.year):
+        for m in (3, 6, 9, 12):
+            qe = (datetime(y, m, 28) + timedelta(days=4)).replace(day=1).date() - timedelta(days=1)
+            if -COMP_QE_BEFORE <= (dt - qe).days <= COMP_QE_AFTER:
+                return True
+    return False
+
+
+def _is_director(r: dict) -> bool:
+    """= insider-scanner main._is_director (on the stored tier / role)."""
+    return (r["_tier"] == "Director" or
+            ("director" in (r.get("insider_role") or "").lower() and r["_tier"] not in INFORMED))
+
+
+def comp_rows(rows: list) -> set:
+    """ids (index into `rows`) matching the director-fees-in-stock pattern (= main._tag_comp_pattern): 3+ distinct
+    directors, same ticker and trade date near a quarter-end, each < $100K and adding < 2% (unknown = small), no new
+    position. Called on the rows public by an event's filing date (point in time)."""
+    groups: dict = {}
+    for i, r in enumerate(rows):
+        d = r["_td"]
+        if not _is_director(r) or not _near_quarter_end(d) or r.get("is_new_position"):
+            continue
+        if _num(r.get("value_k"), 0.0) >= COMP_MAX_VALUE_K:
+            continue
+        pct = _num(r.get("holding_pct_change"))
+        if pct is not None and pct >= COMP_MAX_PCT:
+            continue
+        groups.setdefault((r["ticker"], d), []).append(i)
+    out = set()
+    for g in groups.values():
+        if len({rows[i].get("insider_name") for i in g}) >= COMP_MIN_DIRECTORS:
+            out.update(g)
+    return out
+
+
+def _planned(r) -> bool:
+    return r.get("planned_10b5_1") in (1, True, "1")
 
 
 def _num(v, default=None):
@@ -108,9 +158,14 @@ def build_events(rows: list, sectors: dict | None = None) -> list:
             by_f.setdefault(r["filing_date"], []).append(r)
         for fd, g in sorted(by_f.items()):
             known = [r for r in rs if r["filing_date"] <= fd]           # public by this filing date
+            comp = comp_rows(known)
+            comp_ids = {id(known[i]) for i in comp}
+            # the Radar's row filter: no 10b5-1 planned, no director-fee pattern (point in time)
+            radar = [r for i, r in enumerate(known) if i not in comp and not _planned(r)]
+            rg = [r for r in radar if r["filing_date"] == fd]
             td0 = min(r["_td"] for r in g)
             d0 = P._d(td0)
-            near = {r.get("insider_name") or "?" for r in known
+            near = {r.get("insider_name") or "?" for r in radar
                     if abs((P._d(r["_td"]) - d0).days) <= CLUSTER_DAYS}
             tiers = [r["_tier"] for r in g]
             best = max(tiers, key=lambda t: TIER_RANK.get(t, 0))
@@ -120,13 +175,14 @@ def build_events(rows: list, sectors: dict | None = None) -> list:
                 "ticker": tk, "side": "buy", "disc_date": fd, "trade_date": td0, "sector": sectors.get(tk) or "",
                 "tier": best if best in TIER_RANK else "Other", "value_k": round(val, 1),
                 "n_insiders": len({r.get("insider_name") or "?" for r in g}),
+                "comp_pattern": all(id(r) in comp_ids for r in g),
                 "conv": any(r["_tier"] in INFORMED and (bool(r.get("is_new_position"))
-                                                        or _num(r.get("holding_pct_change"), 0.0) >= CONV_PCT) for r in g),
-                "new_position": any(r["_tier"] in INFORMED and bool(r.get("is_new_position")) for r in g),
-                "large": any(_num(r.get("value_k"), 0.0) >= LARGE_K and r["_tier"] != "10% Owner" for r in g),
-                "weak_ok": any(_num(r.get("value_k"), 0.0) >= WEAK_MIN_K and r["_tier"] != "10% Owner" for r in g),
-                "cluster": len(near) >= CLUSTER_MIN,
-                "planned": (all(p in (1, True, "1") for p in plans) if all(p is not None for p in plans) else None),
+                                                        or _num(r.get("holding_pct_change"), 0.0) >= CONV_PCT) for r in rg),
+                "new_position": any(r["_tier"] in INFORMED and bool(r.get("is_new_position")) for r in rg),
+                "large": any(_num(r.get("value_k"), 0.0) >= LARGE_K and r["_tier"] != "10% Owner" for r in rg),
+                "weak_ok": any(_num(r.get("value_k"), 0.0) >= WEAK_MIN_K and r["_tier"] != "10% Owner" for r in rg),
+                "cluster": bool(rg) and len(near) >= CLUSTER_MIN,
+                "planned": (all(_planned(r) for r in g) if all(p is not None for p in plans) else None),
             })
     out.sort(key=lambda e: (e["ticker"], e["disc_date"]))
     return out
@@ -158,6 +214,7 @@ GROUPS = {
     "conviction + (cluster or weakness)": lambda e: e["conv"] and (e["cluster"] or bool(e.get("into_weak"))),
     "10b5-1 planned":                   lambda e: e["planned"] is True,
     "not planned":                      lambda e: e["planned"] is False,
+    "director-fee pattern":             lambda e: e["comp_pattern"],
 }
 PRIMARY = "Radar insider signal"
 
@@ -197,11 +254,14 @@ def run_study(rows: list, fetch_closes, progress=None, since: str = AUTO_SINCE, 
     events = [e for e in build_events(rows, sectors) if e["disc_date"] >= since]
     if not events:
         raise RuntimeError("no insider purchases in form4_transactions for the sample")
-    monthly, missing, by_t = P.price_events(events, fetch_closes, since, progress)
+    first = min(P._d(e["trade_date"]) for e in events)
+    bench_since = (date(first.year - 1, 12, 31) - timedelta(days=10)).isoformat()   # not 27 years of ETF history
+    monthly, missing, by_t = P.price_events(events, fetch_closes, bench_since, progress)
     priced = [e for e in events if e.get("ret")]
     ct = {name: P.calendar_time(priced, monthly, "buy", f) for name, f in GROUPS.items()}
     six = {k: (v or {}).get("6m") or {} for k, v in ct.items()}
-    pvals = {k: P.p_one_sided(((v.get("monthly_vs_sector") or {}).get("t"))) for k, v in six.items()}
+    pvals = {k: P.p_one_sided((v.get("monthly_vs_sector") or {}).get("t"), (v.get("monthly_vs_sector") or {}).get("n"))
+             for k, v in six.items()}
     adj = P.holm(pvals)
     prim = [e for e in priced if radar_signal(e)]
     return {
@@ -214,7 +274,8 @@ def run_study(rows: list, fetch_closes, progress=None, since: str = AUTO_SINCE, 
             "calendar_time": f"monthly, equal-weight, months with >= {P.CT_MIN_HOLDINGS} holdings",
             "returns": "price returns (no dividends) for stock and benchmark",
             "multiple_testing": "Holm-adjusted one-sided p (mean monthly excess <= 0) of each group's calendar-time "
-                                "6m series, normal approximation",
+                                "6m series, Student t with months - 1 df (no autocorrelation correction); the primary "
+                                "test is judged only by its own pre-set rule",
         },
         "coverage": {"rows": len(rows), "events": len(events), "events_priced": len(priced), "tickers": len(by_t),
                      "tickers_missing_history": len(missing), "missing_sample": missing[:40], "since": since,
@@ -228,6 +289,13 @@ def run_study(rows: list, fetch_closes, progress=None, since: str = AUTO_SINCE, 
             "Many groups are tested: judge on the pre-set primary test; other groups carry Holm-adjusted p-values.",
             "Benchmarks adjust for sector only (no size or momentum adjustment).",
             "Recent filings don't have long windows yet: each horizon counts only events with a complete window (n).",
+            "One stored row per Form 4 (usually its first purchase line): a filing's value can be understated, so the "
+            "size groups (>= $100K, >= $1M, weakness >= $100K) undercount, as in the Radar.",
+            "Sector (for the ETF benchmark) is today's ticker_metadata sector, not the one at the time.",
+            "Signal flags use the Radar's row filter (no 10b5-1 planned, no director-fee pattern), point in time. The "
+            "cluster window is +/-14 days around the event's earliest trade date (the Radar: around each row); into "
+            "weakness uses closes to the trade date (the Radar: the Form 4 price vs month-end closes).",
+            "Calendar-time months overlap holdings: t-stats and p-values carry no autocorrelation correction.",
         ],
         "primary": {
             "group": PRIMARY, "method": "calendar_time", "hold": "6m", "vs": "sector",
@@ -255,7 +323,7 @@ COLS = ("ticker, filing_date, trade_date, insider_name, insider_role, insider_ti
 
 def load_rows(since: str) -> list:
     """Purchase rows filed since `since - 45 days` (cluster look-back), only the columns used. The table is written by
-    insider-scanner (shared osprey-db); a missing optional column is read as NULL."""
+    insider-scanner (shared osprey-db), whose startup adds every column read here."""
     from sqlalchemy import text
     eng = P._engine()
     lo = ((P._d(since) or date(2000, 1, 1)) - timedelta(days=45)).isoformat()
@@ -315,6 +383,8 @@ def start(since: str = AUTO_SINCE, auto: bool = False) -> dict:
             sectors = load_sectors({(r.get("ticker") or "").upper().strip() for r in rows})
 
             def fetch(sym, start_d):
+                if time.monotonic() - t0 > MAX_RUNTIME_S:
+                    raise RuntimeError(f"stopped after {MAX_RUNTIME_S // 60} min (quiet-window cap); retried next night")
                 time.sleep(0.15)                     # paced like the political study
                 data = _fmp_get(f"{FMP_STABLE}/historical-price-eod/full",
                                 {"symbol": sym, "from": start_d, "to": date.today().isoformat()}) or []

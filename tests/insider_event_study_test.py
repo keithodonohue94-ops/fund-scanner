@@ -44,7 +44,7 @@ R = [
     row("AAA", "Dir C", "2026-02-12", "2026-02-11", 5),                                              # same event
     row("AAA", "Dir D", "2026-03-30", "2026-04-02", 10),                       # trade after filing: entry by filing
     row("BBB", "Owner", "2026-03-02", "2026-03-01", 5000, role="10% Owner"),   # 10% owner: never large / weak_q
-    row("CCC", "VP", "2026-03-05", "2026-03-04", 1500, role="SVP Sales", new=1, plan=1),    # large + new position
+    row("CCC", "VP", "2026-03-05", "2026-03-04", 1500, role="SVP Sales", new=1, plan=0),    # large + new position
     row("CCC", "Gift", "2026-03-06", "2026-03-04", 900, nom=1),                 # flagged non-open-market: dropped
     row("CCC", "Sale", "2026-03-06", "2026-03-04", 900, tt="Sale"),            # not a purchase: dropped
     row("bad ticker!", "X", "2026-03-06", "2026-03-04", 900),
@@ -59,7 +59,7 @@ assert a4["trade_date"] == "2026-03-30" and not a4["cluster"], a4               
 b = by[("BBB", "2026-03-02")]
 assert b["tier"] == "10% Owner" and not b["large"] and not b["weak_ok"] and b["sector"] == "", b
 c = by[("CCC", "2026-03-05")]
-assert c["large"] and c["new_position"] and c["conv"] and c["planned"] is True and c["tier"] == "Officer", c
+assert c["large"] and c["new_position"] and c["conv"] and c["planned"] is False and c["tier"] == "Officer", c
 assert a1["planned"] is None
 assert I.radar_signal(a1) and I.radar_signal(a3) and I.radar_signal(c) and not I.radar_signal(b)
 assert not I.radar_signal(a2)
@@ -68,6 +68,23 @@ assert not a2["weak_ok"] and not I.weak_q(a2)         # into weakness but $20K: 
 a2["weak_ok"] = True
 assert I.weak_q(a2) and I.radar_signal(a2)
 a2["into_weak"] = a2["weak_ok"] = False
+# the Radar's row filter (#12 review): director fees in stock (3+ directors, small, near a quarter-end, same trade
+# date) and 10b5-1 planned buys never make a cluster or any signal flag; they stay events of their own groups
+Q = [row("DDD", n, "2026-04-02", "2026-03-31", 30, pct=0.5) for n in ("D1", "D2", "D3")]
+Q += [row("EEE", "CEO E", "2026-05-04", "2026-05-01", 2000, role="Chief Executive Officer", new=1, plan=1)]
+Q += [row("FFF", n, "2026-05-04", "2026-05-01", 30) for n in ("F1", "F2", "F3")]      # not near a quarter-end
+eq = {e["ticker"]: e for e in I.build_events([dict(r) for r in Q])}
+assert eq["DDD"]["comp_pattern"] and not eq["DDD"]["cluster"] and not I.radar_signal(eq["DDD"]), eq["DDD"]
+assert eq["EEE"]["planned"] is True and not eq["EEE"]["conv"] and not eq["EEE"]["large"] and not I.radar_signal(eq["EEE"]), eq["EEE"]
+assert eq["FFF"]["cluster"] and not eq["FFF"]["comp_pattern"] and I.radar_signal(eq["FFF"]), eq["FFF"]
+assert I.GROUPS["director-fee pattern"](eq["DDD"]) and I.GROUPS["10b5-1 planned"](eq["EEE"])
+# point in time: the third director's Form 4 filed later doesn't make the first two a fee pattern on their own day
+Q2 = [row("GGG", "G1", "2026-04-01", "2026-03-31", 30, pct=0.5), row("GGG", "G2", "2026-04-01", "2026-03-31", 30, pct=0.5),
+      row("GGG", "G3", "2026-04-06", "2026-03-31", 30, pct=0.5), row("GGG", "G4", "2026-04-06", "2026-03-31", 30, pct=0.5)]
+eg = {e["disc_date"]: e for e in I.build_events([dict(r) for r in Q2])}
+assert not eg["2026-04-01"]["comp_pattern"] and eg["2026-04-06"]["comp_pattern"] and not eg["2026-04-06"]["cluster"], eg
+assert P.p_one_sided(2.0, 12) == 0.0354 and P.p_one_sided(2.0) == 0.0228
+
 assert set(I.GROUPS) >= {"all buys", I.PRIMARY, "C-Suite", "cluster (3+ insiders, 14d)", "into weakness, >= $100K"}
 
 # ── the run: stored rows + ticker_metadata in the shared DB; auto-run after the political study ──
@@ -132,6 +149,7 @@ assert "OLD" not in [s_ for s_, _ in calls]
 syms = [s for s, _ in calls]
 assert "AAA" in syms and "SPY" in syms and "XLK" in syms
 assert ("AAA", "2025-12-21") in calls, [c for c in calls if c[0] == "AAA"]     # from the year-end before the first trade
+assert ("SPY", "2025-12-21") in calls, [c for c in calls if c[0] == "SPY"]     # benchmarks too, not since 2000
 n = len(calls)
 r2 = A._event_study_auto()
 assert r2["status"] == "skipped" and "insider study already done" in r2["why"] and len(calls) == n, r2
