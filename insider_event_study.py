@@ -158,10 +158,11 @@ def build_events(rows: list, sectors: dict | None = None) -> list:
             by_f.setdefault(r["filing_date"], []).append(r)
         for fd, g in sorted(by_f.items()):
             known = [r for r in rs if r["filing_date"] <= fd]           # public by this filing date
-            comp = comp_rows(known)
-            comp_ids = {id(known[i]) for i in comp}
-            # the Radar's row filter: no 10b5-1 planned, no director-fee pattern (point in time)
-            radar = [r for i, r in enumerate(known) if i not in comp and not _planned(r)]
+            # the Radar's row filter (point in time): no 10b5-1 planned; the director-fee pattern is found among the
+            # rest (as insider-scanner tags it after dropping planned rows) and dropped too
+            unplanned = [r for r in known if not _planned(r)]
+            comp_ids = {id(unplanned[i]) for i in comp_rows(unplanned)}
+            radar = [r for r in unplanned if id(r) not in comp_ids]
             rg = [r for r in radar if r["filing_date"] == fd]
             td0 = min(r["_td"] for r in g)
             d0 = P._d(td0)
@@ -384,7 +385,7 @@ def start(since: str = AUTO_SINCE, auto: bool = False) -> dict:
 
             def fetch(sym, start_d):
                 if time.monotonic() - t0 > MAX_RUNTIME_S:
-                    raise RuntimeError(f"stopped after {MAX_RUNTIME_S // 60} min (quiet-window cap); retried next night")
+                    raise P.RunCapExceeded(f"stopped after {MAX_RUNTIME_S // 60} min (quiet-window cap); retried next night")
                 time.sleep(0.15)                     # paced like the political study
                 data = _fmp_get(f"{FMP_STABLE}/historical-price-eod/full",
                                 {"symbol": sym, "from": start_d, "to": date.today().isoformat()}) or []

@@ -371,6 +371,11 @@ def by_year(events: list, horizon: str = "6m") -> dict:
 
 
 # ── the job ───────────────────────────────────────────────────────────────────
+class RunCapExceeded(RuntimeError):
+    """Raised by a fetch_closes that hit its run-time cap: stops price_events (never read as one ticker's missing
+    history), so a cut-short sample is never stored as a result."""
+
+
 def price_events(events: list, fetch_closes, since: str, progress=None, anchor=None) -> tuple:
     """Harness (#12): price every event (event_returns) one ticker at a time, keeping only month-end closes, so memory
     stays small. fetch_closes(symbol, start) -> {date: close}. anchor(event) -> the earliest date whose closes the
@@ -397,6 +402,8 @@ def price_events(events: list, fetch_closes, since: str, progress=None, anchor=N
         start = (date(first.year - 1, 12, 31) - timedelta(days=10)).isoformat()   # YTD anchor for into_weak
         try:
             c = fetch_closes(tk, start)
+        except RunCapExceeded:
+            raise
         except Exception as ex:
             log.warning("event study %s: %s", tk, ex)
             c = {}

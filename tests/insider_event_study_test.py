@@ -83,6 +83,19 @@ Q2 = [row("GGG", "G1", "2026-04-01", "2026-03-31", 30, pct=0.5), row("GGG", "G2"
       row("GGG", "G3", "2026-04-06", "2026-03-31", 30, pct=0.5), row("GGG", "G4", "2026-04-06", "2026-03-31", 30, pct=0.5)]
 eg = {e["disc_date"]: e for e in I.build_events([dict(r) for r in Q2])}
 assert not eg["2026-04-01"]["comp_pattern"] and eg["2026-04-06"]["comp_pattern"] and not eg["2026-04-06"]["cluster"], eg
+# the run-time cap stops the run (error), never stores a cut-short sample as missing tickers
+_n = [0]
+def capped(sym, start):
+    _n[0] += 1
+    if _n[0] > 14:                                 # 12 benchmarks, then a couple of tickers
+        raise P.RunCapExceeded("stopped")
+    return {d_: 100.0 for d_ in ("2026-01-02", "2026-06-30", "2026-12-01")}
+_many = [row(f"T{i:02d}", "X", "2026-02-03", "2026-02-02", 50) for i in range(40)]
+try:
+    I.run_study([dict(r) for r in _many], capped)
+    raise AssertionError("cap not raised")
+except P.RunCapExceeded:
+    pass
 assert P.p_one_sided(2.0, 12) == 0.0354 and P.p_one_sided(2.0) == 0.0228
 
 assert set(I.GROUPS) >= {"all buys", I.PRIMARY, "C-Suite", "cluster (3+ insiders, 14d)", "into weakness, >= $100K"}
