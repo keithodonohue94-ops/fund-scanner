@@ -164,7 +164,12 @@ assert "AAA" in syms and "SPY" in syms and "XLK" in syms
 assert ("AAA", "2025-12-21") in calls, [c for c in calls if c[0] == "AAA"]     # from the year-end before the first trade
 assert ("SPY", "2025-12-21") in calls, [c for c in calls if c[0] == "SPY"]     # benchmarks too, not since 2000
 n = len(calls)
+import pol_event_study as _P                 # both done: the slot passes to the political full-history run (#84)
+_full, _orig_auto = [], _P.auto_run
+_P.auto_run = lambda since=_P.AUTO_SINCE, study="political": (
+    (_full.append(study) or {"status": "skipped", "why": "full (test)"}) if study == _P.FULL_STUDY else _orig_auto(since, study))
 r2 = A._event_study_auto()
-assert r2["status"] == "skipped" and "insider study already done" in r2["why"] and len(calls) == n, r2
+_P.auto_run = _orig_auto
+assert r2 == {"status": "skipped", "why": "full (test)"} and _full == [_P.FULL_STUDY] and len(calls) == n, r2   # insider not re-run
 assert A.app.test_client().get("/api/insider/event-study").status_code == 401     # login token needed
 print("INSIDER EVENT STUDY OK")

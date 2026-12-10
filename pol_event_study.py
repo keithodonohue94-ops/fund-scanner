@@ -55,6 +55,18 @@ MAX_MISSING_SHARE = 0.20     # more tickers than this without history = FMP trou
 MIN_MISSING_FOR_ERROR = 5    # ... once at least this many are missing (a tiny sample with one delisted name is fine)
 ES_LOCK_KEY = 0x0E5D_7001    # pg advisory lock: one event-study run at a time across processes
 
+# Full-history run (insider-scanner #84): the honest out-of-sample test of the pre-set tests. Its own study key, so the
+# 2026 run (study 'political') stays as it is and both are kept. Same definition() and code, sample since FULL_SINCE.
+FULL_STUDY = "political_full"
+FULL_SINCE = "2012-01-01"
+OOS_BEFORE = "2026-01-01"    # disclosed before this = out-of-sample (the composite's parts were chosen in summer 2026)
+FULL_MAX_ROWS = 40_000       # stored disclosures above this: stop before any FMP call (stream by year first, #84)
+FULL_MAX_RSS_MB = 400        # process RSS above this while pricing: stop (fund-scanner shares its instance)
+FULL_MAX_RUNTIME_S = 40 * 60 # quiet-window cap (03:45 start) ...
+FULL_END_NY = (4, 30)        # ... and never past 04:30 New York time (charter quiet window 00:30-04:30)
+FULL_START_BY_NY = (3, 59)   # the auto-run starts it only up to 03:59 NY (a late misfire after a restart waits a night)
+FULL_MAX_MISSING_SHARE = 0.50  # 2012-2025 holds many delisted / renamed tickers: missing history is expected, and reported
+
 STATE: dict = {"running": False}
 _lock = threading.Lock()
 
@@ -334,6 +346,40 @@ def composite_test(priced: list, ct: dict) -> dict:
     }
 
 
+def split_tests(priced: list, monthly: dict, events: list | None = None) -> dict:
+    """#84: the two pre-set tests (Keith's composite; buys >= $50K) on events disclosed before OOS_BEFORE (out-of-sample)
+    and from it (in-sample, the 2026 run's period), each judged by the same rule (>= 30 events, calendar-time 6m mean
+    monthly excess vs sector > 0 with t >= 2). The calendar-time portfolio of a period holds only that period's events
+    (holdings of late-2025 events run into 2026: their returns are still after the event)."""
+    periods = {"out_of_sample": (lambda e: e["disc_date"] < OOS_BEFORE, f"disclosed before {OOS_BEFORE}"),
+               "in_sample": (lambda e: e["disc_date"] >= OOS_BEFORE, f"disclosed from {OOS_BEFORE}")}
+    out = {"boundary": OOS_BEFORE, "order": ["out_of_sample", "in_sample"],
+           "assumption": "2012-2025 counts as out-of-sample on the basis that the composite's parts (chosen summer 2026) "
+                         "were not chosen from those years' results",
+           "survivorship": "events whose ticker has no price history (often delisted or acquired) are dropped; more of "
+                           "them in older years biases those results upward — see events_unpriced per period"}
+    for key, (f, label) in periods.items():
+        evs = [e for e in priced if f(e)]
+        comp_ct = calendar_time(evs, monthly, "buy", is_composite)
+        prim_f = lambda e: e["amount"] >= SIGNAL_MIN
+        prim_ct = calendar_time(evs, monthly, "buy", prim_f)
+        n_prim = sum(1 for e in evs if e["side"] == "buy" and prim_f(e))
+        six = (prim_ct or {}).get("6m") or {}
+        dates = [e["disc_date"] for e in evs]
+        allp = [e for e in (events or []) if f(e)]
+        out[key] = {"label": label, "events": len(evs), "events_unpriced": len(allp) - len(evs) if events is not None else None,
+                    "tickers_unpriced": len({e["ticker"] for e in allp if not e.get("ret")}) if events is not None else None,
+                    "first": min(dates) if dates else None,
+                    "last": max(dates) if dates else None,
+                    "composite": composite_test(evs, comp_ct),
+                    "primary": {"group": "buys >= $50K", "hold": "6m", "vs": "sector", "events": n_prim,
+                                "calendar_time_6m": six or None, "verdict": _composite_verdict(n_prim, six),
+                                "rule": f">= {COMPOSITE_MIN_EVENTS} events, and the calendar-time 6m mean monthly excess "
+                                        "vs sector > 0 with t >= 2 = supported (same rule as the composite)"},
+                    "by_year_6m": by_year(evs, "6m")}
+    return out
+
+
 def _composite_verdict(n: int, six: dict) -> str:
     if n < COMPOSITE_MIN_EVENTS:
         return f"insufficient evidence ({n} events < {COMPOSITE_MIN_EVENTS})"
@@ -376,7 +422,7 @@ class RunCapExceeded(RuntimeError):
     history), so a cut-short sample is never stored as a result."""
 
 
-def price_events(events: list, fetch_closes, since: str, progress=None, anchor=None) -> tuple:
+def price_events(events: list, fetch_closes, since: str, progress=None, anchor=None, max_missing: float | None = None) -> tuple:
     """Harness (#12): price every event (event_returns) one ticker at a time, keeping only month-end closes, so memory
     stays small. fetch_closes(symbol, start) -> {date: close}. anchor(event) -> the earliest date whose closes the
     event needs (default: its trade or disclosure date). Returns (monthly, missing tickers, tickers). Raises when SPY
@@ -413,9 +459,10 @@ def price_events(events: list, fetch_closes, since: str, progress=None, anchor=N
         for e in evs:
             event_returns(e, c, bench)
         monthly[tk] = month_end_closes(c)
-    if len(missing) >= MIN_MISSING_FOR_ERROR and len(missing) / len(by_t) > MAX_MISSING_SHARE:
+    mx = MAX_MISSING_SHARE if max_missing is None else max_missing
+    if len(missing) >= MIN_MISSING_FOR_ERROR and len(missing) / len(by_t) > mx:
         raise RuntimeError(f"{len(missing)} of {len(by_t)} tickers returned no price history (> "
-                           f"{MAX_MISSING_SHARE:.0%}): FMP trouble? Not stored as a result; retried next night")
+                           f"{mx:.0%}): FMP trouble? Not stored as a result; retried next night")
     return monthly, missing, by_t
 
 
@@ -447,11 +494,18 @@ def p_one_sided(t, n=None) -> float | None:
     return round(tail if t >= 0 else 1 - tail, 4)
 
 
-def run_study(trades: list, fetch_closes, progress=None, since: str = "2012-01-01") -> dict:
+def run_study(trades: list, fetch_closes, progress=None, since: str = "2012-01-01", max_missing: float | None = None,
+              release_rows: bool = False, check=None) -> dict:
     """trades: cleaned API rows. fetch_closes(symbol, start) -> {date: close}. Fetches one ticker at a time and keeps
-    only month-end closes, so memory stays small."""
+    only month-end closes, so memory stays small. release_rows: empty `trades` once the events are built (#84: the
+    caller's list then holds nothing during pricing). check(): called once before any price fetch (#84 RSS guard)."""
+    n_trades = len(trades)
     events = [e for e in build_events(trades) if e["disc_date"] >= since]
-    monthly, missing, by_t = price_events(events, fetch_closes, since, progress)
+    if release_rows:
+        trades.clear()
+    if check:
+        check()
+    monthly, missing, by_t = price_events(events, fetch_closes, since, progress, max_missing=max_missing)
     priced = [e for e in events if e.get("ret")]
     ct = {
         "all buys": calendar_time(priced, monthly, "buy"),
@@ -470,7 +524,7 @@ def run_study(trades: list, fetch_closes, progress=None, since: str = "2012-01-0
             "calendar_time": f"monthly, equal-weight, months with >= {CT_MIN_HOLDINGS} holdings",
             "returns": "price returns (no dividends) for stock and benchmark",
         },
-        "coverage": {"trades": len(trades), "events": len(events), "events_priced": len(priced),
+        "coverage": {"trades": n_trades, "events": len(events), "events_priced": len(priced),
                      "tickers": len(by_t), "tickers_missing_history": len(missing),
                      "missing_sample": missing[:40], "since": since, "definition": definition(since)},
         "caveats": [
@@ -494,6 +548,9 @@ def run_study(trades: list, fetch_closes, progress=None, since: str = "2012-01-0
         "second_test": {"group": "Keith's composite", "method": "calendar_time", "hold": "6m", "vs": "sector",
                         "min_events": COMPOSITE_MIN_EVENTS, "why": "pre-set with Keith on 2026-11-30 (#7)"},
         "composite": composite_test(priced, ct.get("Keith's composite")),
+        **({"split": split_tests(priced, monthly, events),
+            "pooled_note": f"composite / calendar_time / summary above pool every year since {since}, in-sample 2026 "
+                           "included: judge on split.out_of_sample, not on the pooled figures"} if since < OOS_BEFORE else {}),
         "into_weak_coverage": {"buys": sum(1 for e in priced if e["side"] == "buy"),
                                "known": sum(1 for e in priced if e["side"] == "buy" and e.get("into_weak") is not None),
                                "weak": sum(1 for e in priced if e["side"] == "buy" and e.get("into_weak"))},
@@ -559,10 +616,38 @@ def trades_since(since: str) -> str | None:
     return (d - timedelta(days=45)).isoformat() if d and d.year >= 2020 else None
 
 
-def start(since: str = "2012-01-01", auto: bool = False) -> dict:
-    """Kick off the study in a background thread; returns the run id. One at a time (in-process lock, plus a Postgres
-    advisory lock in the thread so a second process can't run it at the same time)."""
+def _ny_hm() -> tuple:
+    from zoneinfo import ZoneInfo
+    n = datetime.now(ZoneInfo("America/New_York"))
+    return (n.hour, n.minute)
+
+
+def _release_memory():
+    import gc
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def count_rows(since_date: str | None) -> int:
+    """Stored disclosures a run would load (DB count only)."""
     from sqlalchemy import text
+    q = "SELECT COUNT(*) FROM political_trades" + (" WHERE disc_date >= :d" if since_date else "")
+    with _engine().begin() as c:
+        return int(c.execute(text(q), {"d": since_date} if since_date else {}).scalar() or 0)
+
+
+def start(since: str = "2012-01-01", auto: bool = False, study: str = "political") -> dict:
+    """Kick off the study in a background thread; returns the run id. One at a time (in-process lock, plus a Postgres
+    advisory lock in the thread so a second process can't run it at the same time). study = FULL_STUDY (#84): the
+    same study stored under its own key, with guards (row count before any FMP call, RSS and runtime caps)."""
+    from sqlalchemy import text
+    if study == FULL_STUDY and not ((0, 30) <= _ny_hm() < FULL_END_NY):
+        # refused before any row or lock: a daytime click would only load rows, fail and use up an auto-run try
+        return {"status": "refused", "why": "the full-history run runs only 00:30-04:30 ET (quiet window, #84)"}
     if not _lock.acquire(blocking=False):
         return {"status": "already running", **STATE}
     import db as _db
@@ -575,8 +660,8 @@ def start(since: str = "2012-01-01", auto: bool = False) -> dict:
         ensure_table()
         with _engine().begin() as c:
             r = c.execute(text("""INSERT INTO event_study_runs (study, started_at, status, progress, definition)
-                                  VALUES ('political', :t, 'running', '0', :d) RETURNING id"""),
-                          {"t": datetime.utcnow().isoformat(), "d": defn})
+                                  VALUES (:s, :t, 'running', '0', :d) RETURNING id"""),
+                          {"s": study, "t": datetime.utcnow().isoformat(), "d": defn})
             run_id = r.scalar()
     except Exception:
         jl.release()
@@ -587,13 +672,22 @@ def start(since: str = "2012-01-01", auto: bool = False) -> dict:
     def work():
         t0, rss0, calls0 = time.monotonic(), _rss_mb(), _fmp_calls()
         peak = [rss0 or 0]
+        full = study == FULL_STUDY
         try:
             import legislators as _leg
             from scanner import _fmp_get, FMP_STABLE
             ts = trades_since(since)
+            if full:                                   # #84: size check first, before loading rows or any FMP call
+                n_stored = count_rows(ts)
+                if n_stored > FULL_MAX_ROWS:
+                    raise RuntimeError(f"{n_stored} stored disclosures > {FULL_MAX_ROWS}: too large to load in one "
+                                       "pass; stream by year first (#84). No FMP calls made")
             rows = _leg.clean_rows(_db.get_political_trades(since_date=ts, limit=500000))
 
             def fetch(sym, start_d):
+                if full and (time.monotonic() - t0 > FULL_MAX_RUNTIME_S or _ny_hm() >= FULL_END_NY):
+                    raise RunCapExceeded(f"stopped at the quiet-window cap ({FULL_MAX_RUNTIME_S // 60} min or "
+                                         f"{FULL_END_NY[0]:02d}:{FULL_END_NY[1]:02d} ET)")
                 time.sleep(0.15)                     # pace FMP like the other batch jobs (avoid 429 -> "missing history")
                 data = _fmp_get(f"{FMP_STABLE}/historical-price-eod/full",
                                 {"symbol": sym, "from": start_d, "to": date.today().isoformat()}) or []
@@ -609,10 +703,19 @@ def start(since: str = "2012-01-01", auto: bool = False) -> dict:
             def prog(i, n):
                 STATE.update(done=i, total=n)
                 peak[0] = max(peak[0], _rss_mb() or 0)
+                if full and peak[0] > FULL_MAX_RSS_MB:
+                    raise RunCapExceeded(f"RSS {peak[0]} MB > {FULL_MAX_RSS_MB} MB at {i}/{n} tickers: stopped (#84)")
                 _update(run_id, progress=f"{i}/{n} tickers")
 
+            def check():
+                r = _rss_mb() or 0
+                peak[0] = max(peak[0], r)
+                if full and r > FULL_MAX_RSS_MB:
+                    raise RunCapExceeded(f"RSS {r} MB > {FULL_MAX_RSS_MB} MB after loading: stopped before any price fetch (#84)")
+
             n_rows = len(rows)
-            payload = run_study(rows, fetch, prog, since=since)
+            payload = run_study(rows, fetch, prog, since=since, max_missing=FULL_MAX_MISSING_SHARE if full else None,
+                                release_rows=full, check=check)
             del rows
             c1 = _fmp_calls()
             payload["resources"] = {            # measured on every run (charter: heavy work posts its numbers)
@@ -624,32 +727,37 @@ def start(since: str = "2012-01-01", auto: bool = False) -> dict:
             _update(run_id, status="ok", finished_at=datetime.utcnow().isoformat(), progress="done",
                     payload=json.dumps(payload))
         except Exception as e:
-            log.exception("political event study failed")
+            log.exception("political event study failed (%s)", study)
             _update(run_id, status="error", finished_at=datetime.utcnow().isoformat(), error=f"{type(e).__name__}: {e}")
         finally:
             jl.release()
             STATE.update(running=False)
             _lock.release()
+            if full:                               # the master also runs the EOD: hand the freed memory back (#6)
+                rows = payload = None
+                _release_memory()
 
     import fmp_meter
-    threading.Thread(target=fmp_meter.bound(work, "event_study"), daemon=True, name="pol-event-study").start()
+    threading.Thread(target=fmp_meter.bound(work, "event_study"), daemon=True, name=f"pol-event-study-{study}").start()
     return {"status": "started", "run_id": run_id}
 
 
-def auto_run(since: str = AUTO_SINCE) -> dict:
+def auto_run(since: str = AUTO_SINCE, study: str = "political") -> dict:
     """Scheduled (fund-scanner, 03:45 ET): start the study when no completed run exists for the current definition.
     Skips while one runs, while the EOD holds its lock, and after AUTO_MAX_ERRORS failed runs of this definition."""
     from sqlalchemy import text
     import db as _db
     if STATE.get("running"):
         return {"status": "skipped", "why": "a run is in progress"}
+    if study == FULL_STUDY and not ((0, 30) <= _ny_hm() <= FULL_START_BY_NY):
+        return {"status": "skipped", "why": "full-history run starts only 00:30-03:59 ET (quiet window)"}
     if _db.job_lock_held(_db.EOD_LOCK_KEY):
         return {"status": "skipped", "why": "the EOD job is running"}
     ensure_table()
     defn = definition(since)
     with _engine().begin() as c:
-        rs = c.execute(text("""SELECT status, started_at FROM event_study_runs WHERE study = 'political'
-                               AND definition = :d"""), {"d": defn}).mappings().all()
+        rs = c.execute(text("""SELECT status, started_at FROM event_study_runs WHERE study = :s
+                               AND definition = :d"""), {"s": study, "d": defn}).mappings().all()
     if any(r["status"] == "ok" for r in rs):
         return {"status": "skipped", "why": "already done for this definition", "definition": defn}
     now = datetime.utcnow()
@@ -661,16 +769,16 @@ def auto_run(since: str = AUTO_SINCE) -> dict:
     if errs >= AUTO_MAX_ERRORS:
         log.warning("event study auto-run: %d failed runs for definition %s; not retrying", errs, defn)
         return {"status": "skipped", "why": f"{errs} failed runs for this definition", "definition": defn}
-    log.info("event study auto-run: starting (since %s, definition %s)", since, defn)
-    return start(since, auto=True)
+    log.info("event study auto-run: starting %s (since %s, definition %s)", study, since, defn)
+    return start(since, auto=True, study=study)
 
 
-def latest() -> dict:
+def latest(study: str = "political") -> dict:
     from sqlalchemy import text
     ensure_table()
     with _engine().begin() as c:
         rows = c.execute(text("""SELECT id, started_at, finished_at, status, progress, error, payload, definition
-                                 FROM event_study_runs WHERE study = 'political' ORDER BY id DESC LIMIT 1""")).mappings().all()
+                                 FROM event_study_runs WHERE study = :s ORDER BY id DESC LIMIT 1"""), {"s": study}).mappings().all()
     if not rows:
         return {"status": "never run"}
     r = dict(rows[0])
@@ -685,7 +793,7 @@ def latest() -> dict:
     if r.get("status") != "ok":            # running / failed: keep the last completed result visible (#7 panel)
         with _engine().begin() as c:
             ok = c.execute(text("""SELECT id, started_at, finished_at, status, payload, definition FROM event_study_runs
-                                   WHERE study = 'political' AND status = 'ok' ORDER BY id DESC LIMIT 1""")).mappings().all()
+                                   WHERE study = :s AND status = 'ok' ORDER BY id DESC LIMIT 1"""), {"s": study}).mappings().all()
         if ok:
             o = dict(ok[0])
             o["payload"] = json.loads(o["payload"]) if o.get("payload") else None
