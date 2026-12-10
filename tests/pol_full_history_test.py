@@ -76,6 +76,8 @@ assert S.latest(S.FULL_STUDY) == {"status": "never run"}, "full run waits until 
 S._ny_hm = lambda: (4, 45)
 _r = S.auto_run(S.FULL_SINCE, study=S.FULL_STUDY)
 assert _r["status"] == "skipped" and "quiet window" in _r["why"], _r
+assert S.start(S.FULL_SINCE, study=S.FULL_STUDY)["status"] == "refused"          # by hand too, outside the window
+assert S.latest(S.FULL_STUDY) == {"status": "never run"}
 S._ny_hm = lambda: (3, 45)
 
 # 2. guard: too many stored disclosures -> error before any FMP call

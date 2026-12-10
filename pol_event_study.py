@@ -645,6 +645,9 @@ def start(since: str = "2012-01-01", auto: bool = False, study: str = "political
     advisory lock in the thread so a second process can't run it at the same time). study = FULL_STUDY (#84): the
     same study stored under its own key, with guards (row count before any FMP call, RSS and runtime caps)."""
     from sqlalchemy import text
+    if study == FULL_STUDY and not ((0, 30) <= _ny_hm() < FULL_END_NY):
+        # refused before any row or lock: a daytime click would only load rows, fail and use up an auto-run try
+        return {"status": "refused", "why": "the full-history run runs only 00:30-04:30 ET (quiet window, #84)"}
     if not _lock.acquire(blocking=False):
         return {"status": "already running", **STATE}
     import db as _db
