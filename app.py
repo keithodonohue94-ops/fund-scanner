@@ -1049,6 +1049,11 @@ def _event_study_auto():
             import insider_event_study as _ies
             res = _ies.auto_run()
             logger.info("insider event study auto-run: %s", res)
+            why = str(res.get("why", ""))
+            if res.get("status") == "skipped" and ("already done" in why or why.endswith("failed insider runs for this definition")):
+                # both done: the political full-history run (#84) gets the slot, once per definition
+                res = _es.auto_run(_es.FULL_SINCE, study=_es.FULL_STUDY)
+                logger.info("political full-history event study auto-run: %s", res)
         return res          # {"status": "skipped", "why": …} is recorded as skipped (#82)
     except Exception:
         logger.exception("event study auto-run failed")
@@ -1635,10 +1640,11 @@ def get_political_trades():
 
 @app.route("/api/political-trades/event-study", methods=["GET"])
 def political_event_study_latest():
-    """GET /api/political-trades/event-study — latest political event-study run (status, progress, results)."""
+    """GET /api/political-trades/event-study — latest political event-study run (status, progress, results); `full` =
+    the latest full-history run (insider-scanner #84, study political_full; both kept)."""
     try:
         import pol_event_study as _es
-        return jsonify(_es.latest())
+        return jsonify({**_es.latest(), "full": _es.latest(_es.FULL_STUDY)})
     except Exception as exc:
         logger.error("event study read error: %s", exc)
         return jsonify({"error": str(exc)}), 500
@@ -1650,7 +1656,9 @@ def political_event_study_run():
     (one FMP history call per ticker; ~20-40 min). Poll GET /api/political-trades/event-study."""
     try:
         import pol_event_study as _es
-        return jsonify(_es.start(since=request.args.get("since") or "2012-01-01"))
+        since = request.args.get("since") or _es.FULL_SINCE
+        # a sample reaching before 2026 is the full-history study (#84): its own key, so the 2026 run stays latest
+        return jsonify(_es.start(since=since, study=_es.FULL_STUDY if since < _es.OOS_BEFORE else "political"))
     except Exception as exc:
         logger.error("event study start error: %s", exc)
         return jsonify({"error": str(exc)}), 500

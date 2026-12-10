@@ -42,6 +42,15 @@ migrations.
   definition (`STUDY_VERSION`). Read: `GET /api/insider/event-study` (agent-key allowlisted); by hand: `POST
   /api/insider/event-study/run`. Test: `tests/insider_event_study_test.py`.
 
+- Political full history (insider-scanner #84, Dec 10 2026): once the 2026 political study and the insider study are
+  done (or given up), `event_study_auto` starts `pol_event_study.auto_run(FULL_SINCE, study=FULL_STUDY)`: the same study
+  over every stored disclosure since 2012-01-01, stored under its own key `political_full` (the 2026 run stays `political`;
+  both kept), once per definition. `payload.split` = the two pre-set tests (composite; buys >= $50K, calendar-time 6m vs
+  sector, same rule) out-of-sample (disclosed before 2026) and in-sample. Guards: > `FULL_MAX_ROWS` (40k) stored
+  disclosures = error before any FMP call; RSS > `FULL_MAX_RSS_MB` (400) or > 40 min = error. Served as `full` in
+  `GET /api/political-trades/event-study`; `POST …/run?since=<before 2026>` goes to the full key. Test:
+  `tests/pol_full_history_test.py`.
+
 ## Rules that bite here
 - Every `/api/` route needs the Osprey login token except `PUBLIC_PATHS` (`tests/auth_routes_test.py` enforces it).
 - Read-only agent key (`AGENT_READ_KEY`, insider-scanner #33): GET only on `AGENT_READ_PATHS`; anything else with it -> 403.
