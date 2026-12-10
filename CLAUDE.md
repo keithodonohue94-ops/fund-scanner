@@ -45,8 +45,11 @@ migrations.
   done (or given up), `event_study_auto` starts `pol_event_study.auto_run(FULL_SINCE, study=FULL_STUDY)`: the same study
   over every stored disclosure since 2012-01-01, stored under its own key `political_full` (the 2026 run stays `political`;
   both kept), once per definition. `payload.split` = the two pre-set tests (composite; buys >= $50K, calendar-time 6m vs
-  sector, same rule) out-of-sample (disclosed before 2026) and in-sample. Guards: > `FULL_MAX_ROWS` (40k) stored
-  disclosures = error before any FMP call; RSS > `FULL_MAX_RSS_MB` (400) or > 40 min = error. Served as `full` in
+  sector, same rule) out-of-sample (disclosed before 2026) and in-sample, with unpriced events per period (survivorship);
+  the pooled top-level figures carry `pooled_note`. Guards: starts only 00:30–03:59 ET; > `FULL_MAX_ROWS` (40k) stored
+  disclosures = error before any FMP call; RSS > `FULL_MAX_RSS_MB` (400) after loading or while pricing, > 40 min or past
+  04:30 ET = error; missing price history tolerated up to 50% (`FULL_MAX_MISSING_SHARE`); rows dropped once events are
+  built and memory released (gc + malloc_trim) at the end, since the master also runs the EOD. Served as `full` in
   `GET /api/political-trades/event-study`; `POST …/run?since=<before 2026>` goes to the full key. Test:
   `tests/pol_full_history_test.py`.
 

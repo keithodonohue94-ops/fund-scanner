@@ -46,6 +46,7 @@ def fake_fmp(url, params=None, *a, **k):
 
 
 scanner._fmp_get = fake_fmp
+S._ny_hm = lambda: (3, 45)                    # the 03:45 ET slot (the full run starts only 00:30-03:59 ET)
 
 
 def wait():
@@ -71,6 +72,12 @@ for _ in range(S.AUTO_MAX_ERRORS):
     chain()
 assert S.latest(S.FULL_STUDY) == {"status": "never run"}, "full run waits until the insider study is done or given up"
 
+# 1b. outside the quiet window the full run doesn't start (a late misfire waits a night)
+S._ny_hm = lambda: (4, 45)
+_r = S.auto_run(S.FULL_SINCE, study=S.FULL_STUDY)
+assert _r["status"] == "skipped" and "quiet window" in _r["why"], _r
+S._ny_hm = lambda: (3, 45)
+
 # 2. guard: too many stored disclosures -> error before any FMP call
 S.FULL_MAX_ROWS, n0 = 3, len(calls)
 r = chain()
@@ -83,11 +90,21 @@ assert S.latest()["status"] == "ok" and S.latest()["payload"]["coverage"]["since
 S.FULL_MAX_ROWS, S.FULL_MAX_RSS_MB = 40_000, 0.001
 chain()
 F = S.latest(S.FULL_STUDY)
-assert F["status"] == "error" and "RSS" in F["error"], F
+assert F["status"] == "error" and "RSS" in F["error"] and "before any price fetch" in F["error"] and len(calls) == n0, F
 S.FULL_MAX_RSS_MB = 400
+# 3b. the 04:30 ET end of the quiet window stops pricing (an error, not a partial result)
+_clock = iter([(3, 45)] * 2 + [(4, 31)] * 10000)
+S._ny_hm = lambda: next(_clock)
+S.FULL_MAX_RSS_MB = 400
+S.start(S.FULL_SINCE, study=S.FULL_STUDY)
+wait()
+F = S.latest(S.FULL_STUDY)
+assert F["status"] == "error" and "04:30 ET" in F["error"], F
+S._ny_hm = lambda: (3, 45)
 
-# 4. the run itself: full sample, split tests out-of-sample first
-r = chain()
+# 4. the run itself (started by hand: the guard runs above used up the auto-run's 3 tries): full sample, split tests
+r = S.start(S.FULL_SINCE, study=S.FULL_STUDY)
+wait()
 assert r["status"] == "started", r
 F = S.latest(S.FULL_STUDY)
 assert F["status"] == "ok" and F["definition"] == S.definition(S.FULL_SINCE), F.get("error")
@@ -99,6 +116,8 @@ oos, ins = sp["out_of_sample"], sp["in_sample"]
 assert oos["events"] == 3 and oos["first"] == "2024-02-20" and oos["last"] == "2025-05-20", oos
 assert ins["events"] == 2 and ins["first"] == "2026-03-20", ins
 assert oos["primary"]["events"] == 3 and ins["primary"]["events"] == 1, (oos["primary"], ins["primary"])   # >= $50K
+assert oos["events_unpriced"] == 0 and ins["tickers_unpriced"] == 0 and "assumption" in sp and "survivorship" in sp
+assert "split.out_of_sample" in p["pooled_note"]
 assert oos["composite"]["verdict"].startswith("insufficient evidence") and oos["primary"]["verdict"].startswith("insufficient")
 assert "2024" in oos["by_year_6m"] and "2026" not in oos["by_year_6m"]
 assert p["resources"]["trades_since"] is None and p["resources"]["trades_loaded"] == 5, p["resources"]
