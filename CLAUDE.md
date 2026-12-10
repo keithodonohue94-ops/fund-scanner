@@ -41,7 +41,6 @@ migrations.
   `event_study_auto` (03:45) only when the political study is done (or gave up); same lock (one study at a time), once per
   definition (`STUDY_VERSION`). Read: `GET /api/insider/event-study` (agent-key allowlisted); by hand: `POST
   /api/insider/event-study/run`. Test: `tests/insider_event_study_test.py`.
-
 - Political full history (insider-scanner #84, Dec 10 2026): once the 2026 political study and the insider study are
   done (or given up), `event_study_auto` starts `pol_event_study.auto_run(FULL_SINCE, study=FULL_STUDY)`: the same study
   over every stored disclosure since 2012-01-01, stored under its own key `political_full` (the 2026 run stays `political`;
