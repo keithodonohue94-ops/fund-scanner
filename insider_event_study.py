@@ -419,7 +419,9 @@ def start(since: str = AUTO_SINCE, auto: bool = False) -> dict:
             P._lock.release()
 
     import fmp_meter
-    threading.Thread(target=fmp_meter.bound(work, "event_study"), daemon=True, name="insider-event-study").start()
+    import job_runs                      # insider-scanner #120: the run thread's own job_runs row (error = it failed)
+    threading.Thread(target=fmp_meter.bound(job_runs.tracked("insider_event_study_run", work), "event_study"),
+                     daemon=True, name="insider-event-study").start()
     return {"status": "started", "run_id": run_id}
 
 

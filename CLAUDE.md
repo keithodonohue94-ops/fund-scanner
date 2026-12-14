@@ -24,6 +24,10 @@ migrations.
   `POST /api/eod-run` starts it by hand; `GET /api/eod-status` shows progress. insider-scanner's watchdog
   (16:50 / 19:00 ET) kicks `/api/eod-run` if no fundamentals were saved today.
 - `calendar` Sunday 18:00: earnings calendar refresh.
+- Event-study run threads (insider-scanner #120, Dec 14 2026): `pol_event_study.start` and `insider_event_study.start`
+  run their thread through `job_runs.tracked`: `event_study_run` (2026 political), `event_study_full_run` (#84),
+  `insider_event_study_run`. A failed run (it logs at ERROR) is an `error` row, shown in osprey-markets `/api/jobs/health`
+  and emailed like any remote job; `event_study_auto`'s own row only says whether it started one.
 - `event_study_auto` daily 03:45 (insider-scanner #7, Dec 6 2026): `pol_event_study.auto_run()` starts the political
   event study (sample since `AUTO_SINCE` 2026-01-01 = Keith's composite test) only when no completed run exists for
   the current study definition (`definition()`: hash of `STUDY_VERSION`, groups, thresholds, horizons, window; stored

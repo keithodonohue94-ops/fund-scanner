@@ -133,4 +133,21 @@ os.environ["AGENT_READ_KEY"] = "k" * 20
 g = c.get("/api/political-trades/event-study", headers={"Authorization": "Bearer " + "k" * 20}).get_json()
 assert g["status"] == "ok" and g["payload"]["coverage"]["since"] == "2026-01-01" and g["full"]["status"] == "ok", g.keys()
 assert g["full"]["payload"]["split"]["out_of_sample"]["events"] == 3
+
+# 6. insider-scanner #120: each study's run thread has its own job_runs row, so a failed run is an `error` there
+#    (the watchdog's /api/jobs/health), not only in event_study_runs
+import job_runs as JR  # noqa: E402
+for _ in range(200):                   # the row is finished just after the thread releases the study's lock
+    if not JR._exec("SELECT 1 FROM job_runs WHERE status = 'running' AND job_id LIKE '%event_study%'", fetch=True):
+        break
+    time.sleep(0.05)
+st = {}
+for jid, status, err in JR._exec("SELECT job_id, status, error FROM job_runs WHERE job_id LIKE '%event_study%_run' "
+                                 "ORDER BY id", fetch=True):
+    st.setdefault(jid, []).append((status, err or ""))
+assert [x[0] for x in st["event_study_run"]] == ["ok"], st.get("event_study_run")
+assert len(st["insider_event_study_run"]) == S.AUTO_MAX_ERRORS and all(x[0] == "error" for x in st["insider_event_study_run"])
+full = st["event_study_full_run"]
+assert [x[0] for x in full] == ["error", "error", "error", "ok"], full                  # rows cap, RSS cap, 04:30, the run
+assert "stored disclosures" in full[0][1] and "RSS" in full[1][1], full
 print("POL FULL HISTORY OK")
