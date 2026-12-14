@@ -738,7 +738,10 @@ def start(since: str = "2012-01-01", auto: bool = False, study: str = "political
                 _release_memory()
 
     import fmp_meter
-    threading.Thread(target=fmp_meter.bound(work, "event_study"), daemon=True, name=f"pol-event-study-{study}").start()
+    import job_runs                      # insider-scanner #120: the run thread's own job_runs row (error = it failed)
+    jid = "event_study_full_run" if study == FULL_STUDY else "event_study_run"
+    threading.Thread(target=fmp_meter.bound(job_runs.tracked(jid, work), "event_study"), daemon=True,
+                     name=f"pol-event-study-{study}").start()
     return {"status": "started", "run_id": run_id}
 
 
