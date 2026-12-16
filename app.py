@@ -166,6 +166,13 @@ SCAN_ORDER = [
 
 # All unique tickers across all universes
 def _all_tickers() -> set:
+    """Read from the shared DB each time: the universes change while this process runs (Keith edits them; insider-scanner
+    rewrites the Discovered one every weekday evening, #15), and a list from boot would leave new names out of the
+    earnings, political, technicals and options steps. The last good list is kept if the DB can't be read."""
+    global UNIVERSES
+    fresh = _load_universes_from_db()
+    if fresh:
+        UNIVERSES = _scanner.UNIVERSES = fresh
     return {t for tickers in UNIVERSES.values() for t in tickers}
 
 

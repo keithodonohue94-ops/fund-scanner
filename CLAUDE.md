@@ -23,6 +23,10 @@ migrations.
 - `eod` 16:20 Mon–Fri: `_eod_job` persists the day's scans, then purges the Cloudflare cache (`CF_API_TOKEN` env var).
   `POST /api/eod-run` starts it by hand; `GET /api/eod-status` shows progress. insider-scanner's watchdog
   (16:50 / 19:00 ET) kicks `/api/eod-run` if no fundamentals were saved today.
+- Universes are read from the shared `universes` table at each EOD step (`_all_tickers()`, insider-scanner #15, Dec 16 2026;
+  before, the list from boot was used for earnings / political / technicals / options). The key `discovered` is managed by
+  insider-scanner's nightly `discovery` job (≤ 150 names, ~+20 FMP calls each per EOD day across the apps); it is scanned like
+  any other universe. Test: `tests/universe_refresh_test.py`.
 - `calendar` Sunday 18:00: earnings calendar refresh.
 - Event-study run threads (insider-scanner #120, Dec 14 2026): `pol_event_study.start` and `insider_event_study.start`
   run their thread through `job_runs.tracked`: `event_study_run` (2026 political), `event_study_full_run` (#84),
