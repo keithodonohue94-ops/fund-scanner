@@ -850,6 +850,20 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_job_state_after_fork)
 
 
+POL_EOD_NEWEST = 100          # disclosures stored per evening for the whole universe (newest first)
+POL_DISCOVERED_DAYS = 365     # …plus a Discovered name's last year: its history isn't stored yet when it enters (#15)
+
+
+def _eod_political(trades: list, discovered: set, today=None) -> list:
+    """What the EOD stores from one full fetch (no extra FMP call): the newest POL_EOD_NEWEST overall, plus every disclosure
+    of the last POL_DISCOVERED_DAYS for Discovered names. Duplicates are ignored when stored."""
+    from datetime import timedelta
+    since = ((today or _db.ny_today()) - timedelta(days=POL_DISCOVERED_DAYS)).isoformat()
+    trades = sorted(trades, key=lambda t: t.get("disc_date") or "", reverse=True)
+    return trades[:POL_EOD_NEWEST] + [t for t in trades[POL_EOD_NEWEST:]
+                                      if t.get("ticker") in discovered and (t.get("disc_date") or "") >= since]
+
+
 def _eod_job():
     with fmp_meter.job("eod"):
         return _eod_job_run()
@@ -956,7 +970,7 @@ def _eod_job_locked():
         _eod_stage("political")
         # ── Political trades refresh ──────────────────────────────────────────
         try:
-            trades   = _fetch_political_trades(tickers=_all_tickers(), limit=100)
+            trades   = _eod_political(_fetch_political_trades(tickers=_all_tickers()), set(UNIVERSES.get("discovered") or []))
             inserted = _db.upsert_political_trades(trades)
             logger.info("Political trades refresh — %d fetched, %d new", len(trades), inserted)
         except Exception as exc:
