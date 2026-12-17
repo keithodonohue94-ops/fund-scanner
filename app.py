@@ -744,7 +744,7 @@ def _wing_scan_ticker(ticker: str, tradier_key: str, atm_out: dict = None, param
                 logger.warning("wing scan %s expiry %s: %s", ticker, expiry, exp_exc)
             time.sleep(0.08)
 
-        if atm_out is not None:
+        if atm_out is not None and not only_tracked:
             try:
                 # no chain with an ATM IV at ≥ 30 DTE inside the window (rare with 183 days): the first one beyond it
                 if not any(dd >= 30 for dd, _, _ in atm_points):
@@ -829,6 +829,16 @@ WING_RESERVE = 15              # Tradier calls per minute the evening scan leave
 WING_FAILS_STOP = 15           # this many stocks in a row without an answer = Tradier is down
 
 
+def _ny_now() -> datetime:
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("America/New_York"))
+
+
+def _after_close(day: date) -> bool:
+    now = _ny_now()
+    return now.date() == day and now.hour >= 16
+
+
 def _market_closed(day: date, key: str) -> bool:
     """Was the market closed that weekday (holiday)? Tradier's calendar; unknown = open."""
     try:
@@ -868,7 +878,9 @@ def _run_wing_eod():
     trade_day = _last_session_day()
     started, t0 = datetime.utcnow(), time.monotonic()
     closed = _market_closed(trade_day, tradier_key)       # a holiday's chains repeat the session before: don't follow
-    follow = not closed
+    # Only the evening scan starts or updates followed pairs: an EOD run by hand before 16:00 ET or at the weekend sees
+    # half a day's volume or old chains
+    follow = not closed and _after_close(trade_day)
     by_ticker = _dd(list)
     if follow:
         try:
@@ -892,10 +904,13 @@ def _run_wing_eod():
         pairs = _wing_scan_ticker(ticker, tradier_key, atm_out=atm, today=trade_day, diag=dg, tracked=by_ticker.get(ticker),
                                   track_out=track, only_tracked=ticker in gone, reserve=WING_RESERVE)
         done += 1
-        fails = fails + 1 if dg.get("calls_failed") and not dg.get("expiries") else 0
+        # no expiry list, or not one chain of it: this stock got no answer
+        fails = fails + 1 if dg.get("calls_failed", 0) >= max(1, dg.get("expiries", 0)) else 0
         for k, v in dg.items():
             if isinstance(v, (int, float)):
                 diag[k] = diag.get(k, 0) + v
+            else:
+                diag.setdefault(k, v)
         if ticker in gone:
             continue
         if atm.get("atm_iv_30d") is not None:
@@ -923,10 +938,12 @@ def _run_wing_eod():
     secs = round(time.monotonic() - t0)
     failed = diag.get("calls_failed", 0)
     if failed > 0.1 * max(diag.get("calls", 0), 1):
-        logger.error("_run_wing_eod: %d of %d Tradier calls failed", failed, diag.get("calls", 0))
+        logger.error("_run_wing_eod: %d of %d Tradier calls failed (first: %s)", failed, diag.get("calls", 0), diag.get("http_error_sample"))
+    if _after_close(trade_day) and _ny_now().strftime("%H:%M") >= "20:30":
+        logger.error("_run_wing_eod: finished after the 20:30 archive, which stored the previous evening's options")
     stats = {"tickers": done, "expiries": diag.get("expiries", 0), "calls": diag.get("calls", 0), "calls_failed": failed,
              "http_429": diag.get("http_429", 0), "paced_s": round(diag.get("paced_s", 0)), "pairs": total_pairs,
-             "left_universe": len(gone), "market_closed": closed, **saved}
+             "left_universe": len(gone), "market_closed": closed, "followed_tonight": follow, **saved}
     _db.save_wing_run(trade_day, started, secs, W.EXPIRY_RULE, stats)
     logger.info("_run_wing_eod complete — %d pairs, %d universes written, %ds, %s",
                 total_pairs, sum(1 for r in results_by_u.values() if r), secs, stats)
@@ -1650,6 +1667,7 @@ def get_options_skew():
 
 
 def _wing_live_scan(universe: str, tickers: list, params: dict):
+    import wing as W
     key = os.environ.get('TRADIER_API_KEY', '')
     st = WING_LIVE[universe]
     try:
@@ -1660,7 +1678,7 @@ def _wing_live_scan(universe: str, tickers: list, params: dict):
                 break
             rows = _wing_scan_ticker(t, key, params=params, diag=st["diag"])
             with _wing_live_lock:
-                st["results"].extend(rows)
+                st["results"].extend({**r, "expiry_rule": W.EXPIRY_RULE} for r in rows)
                 st["scanned"] += 1
                 st["pairs_by_ticker"][t] = len(rows)
             time.sleep(0.3)

@@ -895,7 +895,8 @@ def seed_wing_pairs(today: date) -> int:
         n = 0
         for d in days:
             d = d if isinstance(d, date) else date.fromisoformat(str(d)[:10])
-            if d.weekday() < 5:                     # a few scans before Nov 23 2026 were filed under a weekend date
+            # not evenings: scans filed under a weekend date (before Nov 23 2026) and Thanksgiving's repeat of Nov 25
+            if d.weekday() < 5 and d != date(2026, 11, 26):
                 n += _register_wing_pairs(conn, d, today)
         logger.info("seed_wing_pairs: %d pairs from %d saved evenings", n, len(days))
         return n

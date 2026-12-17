@@ -33,7 +33,7 @@ migrations.
   minute free), waits out a 429 and retries, and counts what still failed (> 10% = an ERROR, so the run alerts). Stops after
   150 min or 15 stocks in a row without an answer, with an ERROR. `wing_runs` = size and runtime per evening.
   Followed pairs: `wing_pairs` / `wing_pair_days` (`wing.track_pair`, its docstring lists the reasons): every pair that ever
-  qualified in an evening scan, read by its exact strikes each evening until expiry, including stocks that left every
+  qualified in an evening scan (a run after 16:00 ET on a trading day), read by its exact strikes each evening until expiry, including stocks that left every
   universe; `passes` NULL = no quote, never a drop-off; nothing on market holidays; live scans never start one; never
   deleted. `GET /api/eod-status` → `options_skew` (runs, per evening pairs / stocks / stocks meeting `put_skew`).
   Test: `tests/wing_follow_test.py` (SQLite, or Postgres with `TEST_PG_URL`).

@@ -119,8 +119,9 @@ U = {"u1": ["AAA", "BBB"], "u2": ["AAA"]}
 A._load_universes_from_db = lambda: {k: list(v) for k, v in U.items()}
 
 
-def evening(d):
+def evening(d, hhmm=(18, 0)):
     A._last_session_day = lambda: d
+    A._ny_now = lambda: A.datetime(d.year, d.month, d.day, *hhmm)
     A._run_wing_eod()
 
 
@@ -132,13 +133,16 @@ def q(sql, **p):
 hist = lambda t: [(str(r["d"])[:10], None if r["passes"] is None else bool(r["passes"]), r["reason"]) for r in q(
     "SELECT d.snapshot_date AS d, d.passes, d.reason FROM wing_pair_days d JOIN wing_pairs p ON p.id = d.pair_id "
     "WHERE p.ticker = :t ORDER BY p.id, d.snapshot_date", t=t)]
-# two old-rule evenings already saved (one filed under a Sunday, one pair already expired by tonight)
+# old-rule evenings already saved, Thanksgiving's repeat among them (one filed under a Sunday, one pair already expired by tonight)
 old = {"ticker": "AAA", "expiry": E1, "dte": 33, "otm_pct": 20, "spot": 100.0, "put_strike": 80.0, "call_strike": 120.0, "put_iv": .6,
        "call_iv": .5, "iv_diff": -.1, "bias": "put", "put_volume": 900, "call_volume": 500, "put_oi": 2000, "call_oi": 1000, "pcr": 1.8}
 for u in ("u1", "u2"):
     D.save_wing_snapshot(u, [old, old], date(2026, 12, 13))
+    D.save_wing_snapshot(u, [old], date(2026, 11, 26))
     D.save_wing_snapshot(u, [old, {**old, "expiry": "2026-12-16"}], date(2026, 12, 15))
 world.update(AAA=(100.0, {E1: chain(), E2: chain(), iso(300): chain()}), BBB=(100.0, {E1: chain(piv=0.46)}))
+evening(T, (15, 59))                          # by hand before the close: the rows are saved as before, nothing is followed
+assert not q("SELECT 1 FROM wing_pairs") and q("SELECT 1 FROM wing_snapshot WHERE snapshot_date = '2026-12-17'")
 evening(T)
 assert hist("AAA") == [("2026-12-15", True, None), ("2026-12-17", True, None), ("2026-12-17", True, None)], hist("AAA")
 assert hist("BBB") == []
@@ -169,10 +173,14 @@ assert len(D.open_wing_pairs(date.fromisoformat(E1))) == 1 and len(q("SELECT 1 F
 U = {"u1": [f"X{i}" for i in range(40)]}
 errs = []; A.logger.error = lambda m, *a: errs.append(m % a if a else m)
 evening(date(2026, 12, 28))
-assert any("stopped after 15 of" in e for e in errs), errs
+assert any("stopped after 15 of" in e for e in errs) and not any("after the 20:30 archive" in e for e in errs), errs
 assert hist("AAA")[-1] == ("2026-12-28", None, "missing_quote")
+U = {"u1": ["BBB"]}; evening(date(2026, 12, 28), (20, 31))
+assert any("after the 20:30 archive" in e for e in errs), errs
+A.WING_LIVE["u1"] = {"results": [], "scanned": 0, "pairs_by_ticker": {}, "diag": {}}
+A._wing_live_scan("u1", ["AAA"], {}); assert {r["expiry_rule"] for r in A.WING_LIVE["u1"]["results"]} == {W.EXPIRY_RULE}
 st = D.wing_status()
-assert "error" not in st and st["runs"][0]["calls_failed"] == 15 and st["runs"][-1]["followed_new"] >= 1 and st["runs"][-1]["expiry_rule"] == W.EXPIRY_RULE, st
+assert "error" not in st and st["runs"][1]["calls_failed"] == 15 and st["runs"][-1]["followed_new"] >= 1 and st["runs"][-1]["expiry_rule"] == W.EXPIRY_RULE, st
 D.ny_today = lambda: D3
 many = [{**old, "ticker": "ZZZ", "put_strike": 80.0 - i} for i in range(3)]
 D.save_wing_snapshot("u1", many, date(2026, 12, 22)); D.save_wing_snapshot("u2", many, date(2026, 12, 22))
