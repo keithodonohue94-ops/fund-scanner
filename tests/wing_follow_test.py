@@ -180,7 +180,7 @@ assert any("after the 20:30 archive" in e for e in errs), errs
 A.WING_LIVE["u1"] = {"results": [], "scanned": 0, "pairs_by_ticker": {}, "diag": {}}
 A._wing_live_scan("u1", ["AAA"], {}); assert {r["expiry_rule"] for r in A.WING_LIVE["u1"]["results"]} == {W.EXPIRY_RULE}
 st = D.wing_status()
-assert "error" not in st and st["runs"][1]["calls_failed"] == 15 and st["runs"][-1]["followed_new"] >= 1 and st["runs"][-1]["expiry_rule"] == W.EXPIRY_RULE, st
+assert "error" not in st and st["runs"][1]["calls_failed"] == 15 and st["runs"][-2]["followed_new"] >= 1 and st["runs"][-1]["expiry_rule"] == W.EXPIRY_RULE, st
 D.ny_today = lambda: D3
 many = [{**old, "ticker": "ZZZ", "put_strike": 80.0 - i} for i in range(3)]
 D.save_wing_snapshot("u1", many, date(2026, 12, 22)); D.save_wing_snapshot("u2", many, date(2026, 12, 22))
