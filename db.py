@@ -8,6 +8,7 @@ Requires DATABASE_URL env var pointing to a PostgreSQL instance.
 Falls back to SQLite for local development.
 """
 
+import json
 import os
 import logging
 from collections import defaultdict
@@ -15,7 +16,7 @@ from datetime import date, datetime, timedelta
 
 from sqlalchemy import (
     create_engine, Column, Float, String, Date, DateTime,
-    Integer, Boolean, UniqueConstraint, Index, text
+    Integer, Boolean, Text, UniqueConstraint, Index, bindparam, text
 )
 from sqlalchemy.orm import declarative_base, sessionmaker
 
@@ -362,6 +363,7 @@ class WingSnapshot(Base):
 
     put_mid       = Column(Float)        # option mid price
     call_mid      = Column(Float)
+    expiry_rule   = Column(String(20))   # wing.EXPIRY_RULE of the scan; NULL = this calendar year's expiries (before Dec 17 2026)
 
     created_at    = Column(DateTime, default=datetime.utcnow)
 
@@ -372,6 +374,59 @@ class WingSnapshot(Base):
         Index("ix_wing_universe", "universe", "snapshot_date"),
         Index("ix_wing_bias",     "bias"),
     )
+
+
+class WingPair(Base):
+    """A put/call pair followed from the first evening it qualified until it expires (insider-scanner #139). Kept forever."""
+    __tablename__ = "wing_pairs"
+
+    id          = Column(Integer, primary_key=True)
+    ticker      = Column(String(20), nullable=False)
+    expiry      = Column(String(10), nullable=False)
+    put_strike  = Column(Float, nullable=False)
+    call_strike = Column(Float, nullable=False)
+    side        = Column(String(10), nullable=False)      # bias on day 1: 'put' | 'call'
+    first_date  = Column(Date, nullable=False)            # day 1 = the first evening scan in which it passed
+    created_at  = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("ticker", "expiry", "put_strike", "call_strike", name="uq_wing_pair"),
+        Index("ix_wing_pair_expiry", "expiry"),
+    )
+
+
+class WingPairDay(Base):
+    """One evening of a followed pair, whether or not it still passes (wing.track_pair). IVs are decimals. Kept forever."""
+    __tablename__ = "wing_pair_days"
+
+    pair_id       = Column(Integer, primary_key=True, autoincrement=False)
+    snapshot_date = Column(Date, primary_key=True)
+    spot          = Column(Float)
+    put_iv        = Column(Float)
+    call_iv       = Column(Float)
+    iv_diff       = Column(Float)
+    put_volume    = Column(Integer)
+    call_volume   = Column(Integer)
+    put_oi        = Column(Integer)
+    call_oi       = Column(Integer)
+    pcr           = Column(Float)
+    passes        = Column(Boolean)                       # NULL = no quote that evening (never read as dropped off)
+    reason        = Column(String(120))                   # why not, comma-separated
+    expiry_rule   = Column(String(20))
+
+    __table_args__ = (Index("ix_wing_pair_day_date", "snapshot_date"),)
+
+
+class WingRun(Base):
+    """Size and runtime of each evening options scan (insider-scanner #138)."""
+    __tablename__ = "wing_runs"
+
+    id            = Column(Integer, primary_key=True)
+    snapshot_date = Column(Date, nullable=False)
+    started_at    = Column(DateTime)
+    seconds       = Column(Integer)
+    expiry_rule   = Column(String(20))
+    stats         = Column(Text)
 
 
 class ReportCalendar(Base):
@@ -768,59 +823,154 @@ def get_technicals_snapshot(universe: str) -> list:
 
 # ── Wing snapshot functions (Options Skew tab) ────────────────────────────────
 
-def save_wing_snapshot(universe: str, pairs: list, snap_date: date = None):
+_WING_COLS = ("dte", "otm_pct", "spot", "call_strike", "put_iv", "call_iv", "iv_diff", "bias", "put_volume", "call_volume",
+              "put_oi", "call_oi", "pcr", "put_mid", "call_mid")
+
+
+def save_wing_snapshot(universe: str, pairs: list, snap_date: date = None, expiry_rule: str = None):
     """
     Replace the universe's wing pairs for the trade date (NY date of the nightly run, passed in so a job
-    that runs past midnight UTC still files under the right day). One row per qualifying pair.
+    that runs past midnight UTC still files under the right day). One row per qualifying pair (the last one wins).
     """
     if not pairs:
         return
     today = snap_date or date.today()
+    rows = {}
+    for row in pairs:
+        ticker, expiry, put_strike = (row.get("ticker") or "").upper(), row.get("expiry", ""), row.get("put_strike")
+        if ticker and expiry and put_strike is not None:
+            rows[(ticker, expiry, put_strike)] = row
     session = _Session()
-    inserted = updated = 0
     try:
         session.query(WingSnapshot).filter_by(snapshot_date=today, universe=universe).delete()
-        for row in pairs:
-            ticker     = (row.get("ticker") or "").upper()
-            expiry     = row.get("expiry", "")
-            put_strike = row.get("put_strike")
-            if not ticker or not expiry or put_strike is None:
-                continue
-            existing = session.query(WingSnapshot).filter_by(
-                snapshot_date=today,
-                universe=universe,
-                ticker=ticker,
-                expiry=expiry,
-                put_strike=put_strike,
-            ).first()
-            fields = {k: row.get(k) for k in (
-                "dte", "otm_pct", "spot", "call_strike",
-                "put_iv", "call_iv", "iv_diff", "bias",
-                "put_volume", "call_volume", "put_oi", "call_oi",
-                "pcr", "put_mid", "call_mid",
-            )}
-            if existing:
-                for k, v in fields.items():
-                    setattr(existing, k, v)
-                updated += 1
-            else:
-                session.add(WingSnapshot(
-                    snapshot_date=today,
-                    universe=universe,
-                    ticker=ticker,
-                    expiry=expiry,
-                    put_strike=put_strike,
-                    **fields,
-                ))
-                inserted += 1
+        session.add_all(WingSnapshot(snapshot_date=today, universe=universe, ticker=t, expiry=e, put_strike=ps,
+                                     expiry_rule=expiry_rule, **{k: row.get(k) for k in _WING_COLS})
+                        for (t, e, ps), row in rows.items())
         session.commit()
-        logger.info("Wing snapshot saved — %s %s: %d inserted, %d updated",
-                    today, universe, inserted, updated)
+        logger.info("Wing snapshot saved — %s %s: %d pairs", today, universe, len(rows))
     except Exception as exc:
         session.rollback()
         logger.error("save_wing_snapshot error: %s", exc)
     finally:
         session.close()
+
+
+# ── Followed options pairs (insider-scanner #139) ─────────────────────────────
+
+_PAIR_DAY_COLS = ("spot", "put_iv", "call_iv", "iv_diff", "put_volume", "call_volume", "put_oi", "call_oi", "pcr", "passes", "reason")
+
+
+def _register_wing_pairs(conn, day: date, alive: date = None) -> int:
+    """Start following every pair saved in wing_snapshot that evening, and store that evening's values for the new ones.
+    In SQL (nothing loaded); a pair saved under several universes counts once. alive: only pairs expiring after this date
+    (default: that evening). Returns the number of new pairs."""
+    have = "FROM wing_snapshot w WHERE w.snapshot_date = :d AND w.expiry > :ds AND w.call_strike IS NOT NULL AND w.bias IN ('put','call')"
+    p = {"d": day, "ds": (alive or day).isoformat(), "now": datetime.utcnow()}
+    n0 = conn.execute(text("SELECT COUNT(*) FROM wing_pairs")).scalar() or 0
+    conn.execute(text("INSERT INTO wing_pairs (ticker, expiry, put_strike, call_strike, side, first_date, created_at) "
+                      f"SELECT w.ticker, w.expiry, w.put_strike, w.call_strike, w.bias, w.snapshot_date, :now {have} ORDER BY w.id "
+                      "ON CONFLICT (ticker, expiry, put_strike, call_strike) DO NOTHING").bindparams(
+                          bindparam("d", type_=Date), bindparam("now", type_=DateTime)), p)
+    conn.execute(text("""
+        INSERT INTO wing_pair_days (pair_id, snapshot_date, spot, put_iv, call_iv, iv_diff, put_volume, call_volume, put_oi, call_oi,
+                                    pcr, passes, reason, expiry_rule)
+        SELECT p.id, w.snapshot_date, w.spot, w.put_iv, w.call_iv, w.iv_diff, w.put_volume, w.call_volume, w.put_oi, w.call_oi,
+               w.pcr, w.bias = p.side, CASE WHEN w.bias = p.side THEN NULL ELSE 'flipped' END, w.expiry_rule
+        FROM wing_snapshot w JOIN wing_pairs p ON p.ticker = w.ticker AND p.expiry = w.expiry AND p.put_strike = w.put_strike
+             AND p.call_strike = w.call_strike
+        WHERE w.snapshot_date = :d AND w.expiry > :ds AND w.bias IN ('put','call')
+        ON CONFLICT (pair_id, snapshot_date) DO NOTHING""").bindparams(bindparam("d", type_=Date)), {"d": day, "ds": p["ds"]})
+    return (conn.execute(text("SELECT COUNT(*) FROM wing_pairs")).scalar() or 0) - n0
+
+
+def seed_wing_pairs(today: date) -> int:
+    """First run only (no pair followed yet): start from the evenings already in wing_snapshot, oldest first, so day 1 is
+    a pair's first saved evening. Only pairs not expired by `today`. Evenings a pair didn't pass were never saved: gaps."""
+    with _engine.begin() as conn:
+        if conn.execute(text("SELECT 1 FROM wing_pairs LIMIT 1")).first():
+            return 0
+        days = [r[0] for r in conn.execute(text("SELECT DISTINCT snapshot_date FROM wing_snapshot WHERE snapshot_date < :d AND "
+                                                "expiry > :ds ORDER BY snapshot_date").bindparams(bindparam("d", type_=Date)),
+                                           {"d": today, "ds": today.isoformat()})]
+        n = 0
+        for d in days:
+            d = d if isinstance(d, date) else date.fromisoformat(str(d)[:10])
+            # not evenings: scans filed under a weekend date (before Nov 23 2026) and Thanksgiving's repeat of Nov 25
+            if d.weekday() < 5 and d != date(2026, 11, 26):
+                n += _register_wing_pairs(conn, d, today)
+        logger.info("seed_wing_pairs: %d pairs from %d saved evenings", n, len(days))
+        return n
+
+
+def open_wing_pairs(today: date) -> list:
+    """Followed pairs that haven't expired by that evening."""
+    with _engine.connect() as conn:
+        return [dict(r._mapping) for r in conn.execute(text(
+            "SELECT id, ticker, expiry, put_strike, call_strike, side, first_date FROM wing_pairs WHERE expiry > :ds"),
+            {"ds": today.isoformat()})]
+
+
+def save_wing_pair_days(day: date, followed: list, values: dict, expiry_rule: str) -> dict:
+    """
+    Store the evening: each followed pair's values ({pair id: wing.track_pair dict}; no value = its chain didn't load =
+    missing_quote), then start following tonight's new pairs. Re-running an evening updates it, except that a missing
+    quote never replaces stored values and a pair's own day 1 keeps the scan it qualified in.
+    """
+    rows, missing = [], 0
+    for t in followed:
+        v = values.get(t["id"]) or {"passes": None, "reason": "missing_quote"}
+        if v["passes"] is None:
+            missing += 1
+        if str(t["first_date"])[:10] == day.isoformat() and not v["passes"]:
+            continue
+        rows.append({"pair_id": t["id"], "snapshot_date": day, "expiry_rule": expiry_rule, **{k: v.get(k) for k in _PAIR_DAY_COLS}})
+    cols = ("pair_id", "snapshot_date") + _PAIR_DAY_COLS + ("expiry_rule",)
+    sql = text(f"INSERT INTO wing_pair_days ({', '.join(cols)}) VALUES ({', '.join(':' + c for c in cols)}) "
+               "ON CONFLICT (pair_id, snapshot_date) DO UPDATE SET "
+               + ", ".join(f"{c} = excluded.{c}" for c in _PAIR_DAY_COLS + ("expiry_rule",))
+               + " WHERE excluded.passes IS NOT NULL").bindparams(bindparam("snapshot_date", type_=Date), bindparam("passes", type_=Boolean))
+    with _engine.begin() as conn:
+        if rows:
+            conn.execute(sql, rows)
+        new = _register_wing_pairs(conn, day)
+    return {"followed": len(followed), "followed_passing": sum(1 for v in values.values() if v.get("passes")),
+            "followed_missing": missing, "followed_new": new}
+
+
+def save_wing_run(day: date, started: datetime, seconds: int, expiry_rule: str, stats: dict):
+    session = _Session()
+    try:
+        session.add(WingRun(snapshot_date=day, started_at=started, seconds=seconds, expiry_rule=expiry_rule, stats=json.dumps(stats)))
+        session.commit()
+    except Exception as exc:
+        session.rollback()
+        logger.error("save_wing_run error: %s", exc)
+    finally:
+        session.close()
+
+
+def wing_status(evenings: int = 10) -> dict:
+    """Counts only, for /api/eod-status: the latest evening scans (runtime, calls) and per evening the pairs, stocks and how
+    many stocks meet the put_skew trim rule (≥ 3 pairs, put-biased ≥ 2 × call-biased), so a rule change can be measured."""
+    try:
+        with _engine.connect() as conn:
+            runs = [{**json.loads(r.stats or "{}"), "date": str(r.snapshot_date)[:10], "seconds": r.seconds, "expiry_rule": r.expiry_rule}
+                    for r in conn.execute(text("SELECT snapshot_date, seconds, expiry_rule, stats FROM wing_runs ORDER BY id DESC LIMIT :n"),
+                                          {"n": evenings})]
+            days = [dict(r._mapping) for r in conn.execute(text("""
+                SELECT snapshot_date AS date, MAX(rule) AS expiry_rule, SUM(n) AS pairs, COUNT(*) AS stocks,
+                       SUM(CASE WHEN n >= 3 AND puts >= 2 * (n - puts) THEN 1 ELSE 0 END) AS put_skew_stocks
+                FROM (SELECT snapshot_date, ticker, MAX(expiry_rule) AS rule, COUNT(*) AS n, SUM(CASE WHEN bias = 'put' THEN 1 ELSE 0 END) AS puts
+                      FROM (SELECT DISTINCT snapshot_date, ticker, expiry, put_strike, call_strike, bias, expiry_rule
+                            FROM wing_snapshot WHERE snapshot_date >= :since) a GROUP BY snapshot_date, ticker) b
+                GROUP BY snapshot_date ORDER BY snapshot_date DESC LIMIT :n""").bindparams(bindparam("since", type_=Date)),
+                {"since": ny_today() - timedelta(days=2 * evenings), "n": evenings})]
+            for d in days:
+                d.update(date=str(d["date"])[:10], pairs=int(d["pairs"]), put_skew_stocks=int(d["put_skew_stocks"]))
+        return {"runs": runs, "evenings": days}
+    except Exception as exc:
+        logger.warning("wing_status: %s", exc)
+        return {"error": type(exc).__name__}
 
 
 def get_wing_snapshot(universe: str, bias: str = None) -> list:

@@ -27,6 +27,16 @@ migrations.
   before, the list from boot was used for earnings / political / technicals / options). The key `discovered` is managed by
   insider-scanner's nightly `discovery` job (≤ 150 names, ~+20 FMP calls each per EOD day across the apps); it is scanned like
   any other universe. Test: `tests/universe_refresh_test.py`.
+- Options step of the EOD (`_run_wing_eod`; insider-scanner #138 / #139, Dec 17 2026): expiries 1–183 days ahead
+  (`wing.EXPIRY_RULE` `dte183`, stored per row; NULL = the old calendar-year rule). Tradier only, one token shared by all
+  services and the tabs: `_tradier_json` paces itself by Tradier's `X-Ratelimit-*` headers (the evening scan leaves 15 calls a
+  minute free), waits out a 429 and retries, and counts what still failed (> 10% = an ERROR, so the run alerts). Stops after
+  150 min or 15 stocks in a row without an answer, with an ERROR. `wing_runs` = size and runtime per evening.
+  Followed pairs: `wing_pairs` / `wing_pair_days` (`wing.track_pair`, its docstring lists the reasons): every pair that ever
+  qualified in an evening scan (a run after 16:00 ET on a trading day), read by its exact strikes each evening until expiry, including stocks that left every
+  universe; `passes` NULL = no quote, never a drop-off; nothing on market holidays; live scans never start one; never
+  deleted. `GET /api/eod-status` → `options_skew` (runs, per evening pairs / stocks / stocks meeting `put_skew`).
+  Test: `tests/wing_follow_test.py` (SQLite, or Postgres with `TEST_PG_URL`).
 - `calendar` Sunday 18:00: earnings calendar refresh.
 - Event-study run threads (insider-scanner #120, Dec 14 2026): `pol_event_study.start` and `insider_event_study.start`
   run their thread through `job_runs.tracked`: `event_study_run` (2026 political), `event_study_full_run` (#84),

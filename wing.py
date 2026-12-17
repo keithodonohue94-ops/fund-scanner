@@ -2,12 +2,14 @@
 Options skew ("wing") scan — the single implementation behind the Options Skew tab (live), the nightly
 wing_snapshot history, the Radar and the morning brief.
 
-This is an exact port of the original browser scan (osprey.html, _WING_WORKER_SRC → scanTicker). It is
+This is an exact port of the original browser scan (osprey.html, _WING_WORKER_SRC → scanTicker), except for the
+expiry window (Keith, Dec 16 2026, insider-scanner #138: six months ahead instead of this calendar year). It is
 parity-tested against that JavaScript (insider-scanner/tests/wing_parity.py). Do not change the rules here
 without changing them deliberately everywhere — the saved history is only comparable if they stay fixed.
 
 Rules (defaults = the tab's defaults):
-  - expiries: this calendar year, DTE > 0 (same-day expiries excluded)
+  - expiries: 0 < DTE ≤ 183 days from the New York trade date (EXPIRY_RULE; same-day expiries excluded). Rows saved
+    before Dec 17 2026 used "this calendar year" (wing_snapshot.expiry_rule NULL): never pool the two
   - per expiry: puts at least min_otm % below spot and calls at least min_otm % above spot must both exist
   - one pair per whole % OTM (rounded half-up), walking puts from nearest-to-spot outward
   - call leg: the call strike closest to spot × (1 + otm%/100)
@@ -23,6 +25,8 @@ from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 import math
 
+HORIZON_DAYS = 183
+EXPIRY_RULE = "dte183"          # stored on every wing_snapshot row and tracked-pair day; NULL = the old calendar-year rule
 DEFAULTS = {"min_otm": 20.0, "min_iv_diff": 5.0, "min_vol": 50, "min_oi": 100}
 
 
@@ -81,8 +85,7 @@ def dte(expiry: str, today: date) -> int:
 
 
 def target_expiries(expirations: list, today: date) -> list:
-    yr = str(today.year)
-    return [e for e in expirations if dte(e, today) > 0 and str(e).startswith(yr)]
+    return [e for e in expirations if 0 < dte(e, today) <= HORIZON_DAYS]
 
 
 def pairs_for_expiry(ticker: str, expiry: str, chain: list, spot: float, today: date,
@@ -150,6 +153,68 @@ def pairs_for_expiry(ticker: str, expiry: str, chain: list, spot: float, today: 
                      "put_volume": put_vol, "call_volume": call_vol, "put_oi": put_oi, "call_oi": call_oi, "pcr": pcr,
                      "call_mid": call_mid, "put_mid": put_mid, "bias": "put" if put_bias else "call"})
     return rows
+
+
+def _leg(chain: list, typ: str, strike: float):
+    return next((o for o in chain if o.get("option_type") == typ and abs(float(o["strike"]) - strike) < 1e-6), None)
+
+
+def _count(opt, k):
+    """Volume / open interest of a quoted leg; None (not 0) when the leg or the field is missing."""
+    v = (opt or {}).get(k)
+    return None if v is None else _int(v)
+
+
+def track_pair(chain: list, spot: float, put_strike: float, call_strike: float, side: str, qualified: bool = False) -> dict:
+    """
+    One followed pair (insider-scanner #139) read by its exact strikes from the evening's chain, at the default rules.
+    side = its day-1 bias ('put' | 'call'). Returns the day's values plus
+      passes: True / False = it still qualifies on its day-1 side; None = can't be judged (a leg has no quote or IV)
+      reason: every rule it fails, comma-separated (None when it passes):
+        missing_quote  a leg isn't in the chain or has no IV (never read as a fade)
+        inside_otm     the stock moved: the put is now < 20% out, or the call is and is no longer the strike nearest
+                       the put's distance on the other side (the strike the scan itself would pick)
+        flipped        IV diff now ≥ 5 points on the other side
+        skew_faded     |IV diff| < 5 points, or on the other side by less than 5
+        thin_volume / thin_oi   a leg below 50 volume / 100 OI
+        unconfirmed    OI or put/call volume no longer agrees with the side
+    qualified: the evening's scan itself returned this pair; it then passes unless its side changed.
+    """
+    chain = chain or []
+    put, call = _leg(chain, "put", put_strike), _leg(chain, "call", call_strike)
+    piv, civ = _iv(put) if put else 0.0, _iv(call) if call else 0.0
+    piv = piv if piv and not math.isnan(piv) else None
+    civ = civ if civ and not math.isnan(civ) else None
+    pv, cv, po, co = _count(put, "volume"), _count(call, "volume"), _count(put, "open_interest"), _count(call, "open_interest")
+    d = civ - piv if piv is not None and civ is not None else None
+    out = {"spot": spot, "put_iv": piv, "call_iv": civ, "iv_diff": d, "put_volume": pv, "call_volume": cv, "put_oi": po,
+           "call_oi": co, "pcr": _to_fixed3(pv / cv) if pv is not None and cv else None}
+    if d is None or None in (pv, cv, po, co):
+        return {**out, "passes": None, "reason": "missing_quote"}
+    sgn = 1 if side == "call" else -1
+    why = []
+    if not qualified:
+        put_otm = (spot - put_strike) / spot * 100
+        call_otm = (call_strike - spot) / spot * 100
+        target = spot * (1 + _round_half_up(put_otm) / 100)
+        nearest = min((abs(float(o["strike"]) - target) for o in chain if o.get("option_type") == "call"), default=0)
+        if put_otm < DEFAULTS["min_otm"] or (call_otm < DEFAULTS["min_otm"] and abs(call_strike - target) > nearest + 1e-6):
+            why.append("inside_otm")
+    lim = DEFAULTS["min_iv_diff"] / 100
+    if d * sgn <= -lim:
+        why.append("flipped")
+    elif d * sgn < lim:
+        why.append("skew_faded")
+    if min(pv, cv) < DEFAULTS["min_vol"]:
+        why.append("thin_volume")
+    if min(po, co) < DEFAULTS["min_oi"]:
+        why.append("thin_oi")
+    if not why or why == ["inside_otm"]:
+        p = out["pcr"]
+        ok = (po > co and p > 1) if side == "put" else (co > po and p < 1)
+        if not ok:
+            why.append("unconfirmed")
+    return {**out, "passes": not why, "reason": ",".join(why) or None}
 
 
 def spot_from_quote(q: dict) -> float:

@@ -629,32 +629,73 @@ def _constant_maturity_iv(points: list, target_dte: int = 30) -> dict:
     return out
 
 
+def _tradier_wait(headers, reserve: int) -> float:
+    """Seconds to wait so `reserve` calls of Tradier's per-minute limit stay free (X-Ratelimit-* response headers; every
+    Osprey service and the tabs share one token). 0 when there is room or the headers are missing."""
+    try:
+        if int(headers.get("X-Ratelimit-Available")) >= reserve:
+            return 0.0
+        return min(61.0, max(0.5, float(headers.get("X-Ratelimit-Expiry")) / 1000 - time.time() + 0.5))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _tradier_json(path: str, key: str, params: dict, dg: dict, reserve: int = 5):
+    """One Tradier GET: paced by its rate-limit headers, a 429 waits for the next window (≤ 3 retries) and a network
+    error or 5xx is tried once more, so an expiry isn't dropped without a trace (#138). None = failed, counted in dg."""
+    import requests as _req
+    bump = lambda k, n=1: dg.__setitem__(k, dg.get(k, 0) + n)
+    n429 = nerr = 0
+    while True:
+        bump("calls")
+        try:
+            r = _req.get("https://api.tradier.com/v1/markets" + path, params=params, timeout=20,
+                         headers={"Authorization": f"Bearer {key}", "Accept": "application/json"})
+            code = r.status_code
+        except _req.RequestException as exc:
+            r, code = None, type(exc).__name__
+        if r is not None and r.ok:
+            w = _tradier_wait(r.headers, reserve)
+            if w:
+                bump("paced_s", round(w, 1))
+                time.sleep(w)
+            return r.json()
+        bump(f"http_{code}")
+        if code == 429 and n429 < 3:
+            n429 += 1
+            time.sleep(_tradier_wait(r.headers, 10 ** 6) or (10, 20, 30)[n429 - 1])
+            continue
+        if (r is None or code >= 500) and nerr < 1:
+            nerr += 1
+            time.sleep(2)
+            continue
+        bump("calls_failed")
+        dg.setdefault("http_error_sample", f"{path} → {code}: {r.text[:160] if r is not None else ''}")
+        return None
+
+
 def _wing_scan_ticker(ticker: str, tradier_key: str, atm_out: dict = None, params: dict = None,
-                      today: date = None, diag: dict = None) -> list:
+                      today: date = None, diag: dict = None, tracked: list = None, track_out: dict = None,
+                      only_tracked: bool = False, reserve: int = 5) -> list:
     """
     Options-skew scan for one ticker via Tradier. Pair selection lives in wing.py — an exact, parity-tested
     port of the Options Skew tab's original browser scan (see wing.py for the rules).
 
     atm_out: optional dict, filled with this ticker's constant-maturity 30-day ATM IV (iv_history table)
     from the same chains, whether or not any pair qualifies.
+    tracked / track_out (evening scan, insider-scanner #139): the ticker's followed pairs (id, expiry, put_strike,
+    call_strike, side) → track_out[id] = W.track_pair(...) for every chain that loaded.
+    only_tracked: read only the followed pairs' expiries (a stock no longer in any universe).
     """
-    import requests as _req
     import wing as W
 
     p = {**W.DEFAULTS, **(params or {})}
-    base = "https://api.tradier.com/v1/markets"
-    hdrs = {"Authorization": f"Bearer {tradier_key}", "Accept": "application/json"}
     today_dt = today or _ny_today()
     dg = diag if diag is not None else {}
     bump = lambda k, n=1: dg.__setitem__(k, dg.get(k, 0) + n)
 
     def get(path, **params_):
-        r = _req.get(f"{base}{path}", params=params_, headers=hdrs, timeout=20)
-        if not r.ok:
-            bump(f"http_{r.status_code}")
-            dg.setdefault("http_error_sample", f"{path} → {r.status_code}: {r.text[:160]}")
-            return None
-        return r.json()
+        return _tradier_json(path, tradier_key, params_, dg, reserve)
 
     try:
         d = get("/options/expirations", symbol=ticker, includeAllRoots="true")
@@ -662,6 +703,8 @@ def _wing_scan_ticker(ticker: str, tradier_key: str, atm_out: dict = None, param
         if isinstance(exp_raw, str):
             exp_raw = [exp_raw]
         expirations = W.target_expiries(exp_raw, today_dt)
+        if only_tracked:
+            expirations = [e for e in expirations if any(str(e) == x["expiry"] for x in tracked or [])]
         if not expirations:
             bump("tickers_no_expiries")
             return []
@@ -687,15 +730,23 @@ def _wing_scan_ticker(ticker: str, tradier_key: str, atm_out: dict = None, param
                     _atm = _atm_iv_from_chain(ch, spot)
                     if _atm:
                         atm_points.append((W.dte(expiry, today_dt), str(expiry), _atm))
-                pairs += W.pairs_for_expiry(ticker, expiry, ch, spot, today_dt, p["min_otm"], p["min_iv_diff"],
-                                            p["min_vol"], p["min_oi"], stats=dg)
+                got = W.pairs_for_expiry(ticker, expiry, ch, spot, today_dt, p["min_otm"], p["min_iv_diff"],
+                                         p["min_vol"], p["min_oi"], stats=dg)
+                pairs += got
+                if track_out is not None:
+                    ok = {(x["put_strike"], x["call_strike"]) for x in got}
+                    for t in tracked or []:
+                        if t["expiry"] == str(expiry):
+                            track_out[t["id"]] = W.track_pair(ch, spot, t["put_strike"], t["call_strike"], t["side"],
+                                                              (t["put_strike"], t["call_strike"]) in ok)
             except Exception as exp_exc:
+                bump("expiry_exceptions")
                 logger.warning("wing scan %s expiry %s: %s", ticker, expiry, exp_exc)
             time.sleep(0.08)
 
-        if atm_out is not None:
+        if atm_out is not None and not only_tracked:
             try:
-                # current-year expiries may not reach 30 DTE late in the year: fetch the first one beyond it
+                # no chain with an ATM IV at ≥ 30 DTE inside the window (rare with 183 days): the first one beyond it
                 if not any(dd >= 30 for dd, _, _ in atm_points):
                     beyond = sorted(e for e in exp_raw if str(e) not in expirations and W.dte(e, today_dt) >= 30)
                     if beyond:
@@ -773,13 +824,42 @@ def _run_technicals_eod():
                 sum(1 for r in results_by_u.values() if r))
 
 
+WING_MAX_S = 150 * 60          # the evening scan stops here (16:20 EOD, options step ~17:10, archive 20:30)
+WING_RESERVE = 15              # Tradier calls per minute the evening scan leaves for the tabs and the other services
+WING_FAILS_STOP = 15           # this many stocks in a row without an answer = Tradier is down
+
+
+def _ny_now() -> datetime:
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("America/New_York"))
+
+
+def _after_close(day: date) -> bool:
+    now = _ny_now()
+    return now.date() == day and now.hour >= 16
+
+
+def _market_closed(day: date, key: str) -> bool:
+    """Was the market closed that weekday (holiday)? Tradier's calendar; unknown = open."""
+    try:
+        d = _tradier_json("/calendar", key, {"month": day.month, "year": day.year}, {})
+        days = (((d or {}).get("calendar") or {}).get("days") or {}).get("day") or []
+        return any(x.get("date") == day.isoformat() and x.get("status") == "closed" for x in days)
+    except Exception as exc:
+        logger.warning("market calendar: %s", exc)
+        return False
+
+
 def _run_wing_eod():
     """
     Run Tradier-based Wing Scanner across all tracked tickers and persist to DB by universe.
     Uses the same filters as the frontend Wing Scanner (panel-wing):
-      min_otm=20%, min_iv_diff=5%, min_vol=50, min_oi=100.
+      min_otm=20%, min_iv_diff=5%, min_vol=50, min_oi=100; expiries up to 183 days out (wing.py).
+    Every pair that qualified on an earlier evening is followed until it expires (insider-scanner #139): its values are
+    stored each evening in wing_pair_days, whether or not it still passes. Each run's size and runtime: wing_runs.
     """
     from collections import defaultdict as _dd
+    import wing as W
 
     tradier_key = os.environ.get('TRADIER_API_KEY', '')
     if not tradier_key:
@@ -795,12 +875,44 @@ def _run_wing_eod():
     results_by_u  = _dd(list)
     total_pairs   = 0
 
-    logger.info("_run_wing_eod: scanning %d tickers via Tradier", len(all_tkrs))
     trade_day = _last_session_day()
+    started, t0 = datetime.utcnow(), time.monotonic()
+    closed = _market_closed(trade_day, tradier_key)       # a holiday's chains repeat the session before: don't follow
+    # Only the evening scan starts or updates followed pairs: an EOD run by hand before 16:00 ET or at the weekend sees
+    # half a day's volume or old chains
+    follow = not closed and _after_close(trade_day)
+    by_ticker = _dd(list)
+    if follow:
+        try:
+            _db.seed_wing_pairs(trade_day)
+            for t in _db.open_wing_pairs(trade_day):
+                by_ticker[t["ticker"]].append(t)
+        except Exception as exc:
+            follow = False
+            logger.error("_run_wing_eod: followed pairs not loaded, none saved tonight: %s", exc)
+    gone = sorted(set(by_ticker) - set(all_tkrs))         # left every universe: followed to expiry all the same
+    logger.info("_run_wing_eod: scanning %d tickers via Tradier, %d followed pairs", len(all_tkrs),
+                sum(map(len, by_ticker.values())))
     iv_rows = []   # one ATM IV row per ticker for the iv_history table
-    for ticker in all_tkrs:
-        atm = {}
-        pairs = _wing_scan_ticker(ticker, tradier_key, atm_out=atm, today=trade_day)
+    diag, track, fails, done = {}, {}, 0, 0
+    for ticker in all_tkrs + gone:
+        if time.monotonic() - t0 > WING_MAX_S or fails >= WING_FAILS_STOP:
+            logger.error("_run_wing_eod: stopped after %d of %d stocks (%s); the rest have no options rows tonight", done,
+                         len(all_tkrs) + len(gone), "Tradier not answering" if fails >= WING_FAILS_STOP else "time limit")
+            break
+        atm, dg = {}, {}
+        pairs = _wing_scan_ticker(ticker, tradier_key, atm_out=atm, today=trade_day, diag=dg, tracked=by_ticker.get(ticker),
+                                  track_out=track, only_tracked=ticker in gone, reserve=WING_RESERVE)
+        done += 1
+        # no expiry list, or not one chain of it: this stock got no answer
+        fails = fails + 1 if dg.get("calls_failed", 0) >= max(1, dg.get("expiries", 0)) else 0
+        for k, v in dg.items():
+            if isinstance(v, (int, float)):
+                diag[k] = diag.get(k, 0) + v
+            else:
+                diag.setdefault(k, v)
+        if ticker in gone:
+            continue
         if atm.get("atm_iv_30d") is not None:
             iv_rows.append(atm)
         if pairs:
@@ -808,17 +920,33 @@ def _run_wing_eod():
             for ukey, tlist in universes_now.items():
                 if ticker in tlist:
                     results_by_u[ukey].extend(pairs)
-        time.sleep(0.6)   # Tradier rate limits; chains with greeks are heavy
+        time.sleep(0.3)   # on top of the pacing by Tradier's own rate-limit headers
 
     for ukey, rows in results_by_u.items():
         if rows:
-            _db.save_wing_snapshot(ukey, rows, snap_date=trade_day)
+            _db.save_wing_snapshot(ukey, rows, snap_date=trade_day, expiry_rule=W.EXPIRY_RULE)
 
     iv_written = _db.save_iv_snapshot(iv_rows, snap_date=trade_day)
     logger.info("_run_wing_eod: ATM IV saved for %d of %d tickers", iv_written, len(all_tkrs))
 
-    logger.info("_run_wing_eod complete — %d pairs found, %d universes written",
-                total_pairs, sum(1 for r in results_by_u.values() if r))
+    saved = {}
+    if follow:
+        try:
+            saved = _db.save_wing_pair_days(trade_day, [t for ts in by_ticker.values() for t in ts], track, W.EXPIRY_RULE)
+        except Exception as exc:
+            logger.error("_run_wing_eod: followed pairs not saved: %s", exc)
+    secs = round(time.monotonic() - t0)
+    failed = diag.get("calls_failed", 0)
+    if failed > 0.1 * max(diag.get("calls", 0), 1):
+        logger.error("_run_wing_eod: %d of %d Tradier calls failed (first: %s)", failed, diag.get("calls", 0), diag.get("http_error_sample"))
+    if _after_close(trade_day) and _ny_now().strftime("%H:%M") >= "20:30":
+        logger.error("_run_wing_eod: finished after the 20:30 archive, which stored the previous evening's options")
+    stats = {"tickers": done, "expiries": diag.get("expiries", 0), "calls": diag.get("calls", 0), "calls_failed": failed,
+             "http_429": diag.get("http_429", 0), "paced_s": round(diag.get("paced_s", 0)), "pairs": total_pairs,
+             "left_universe": len(gone), "market_closed": closed, "followed_tonight": follow, **saved}
+    _db.save_wing_run(trade_day, started, secs, W.EXPIRY_RULE, stats)
+    logger.info("_run_wing_eod complete — %d pairs, %d universes written, %ds, %s",
+                total_pairs, sum(1 for r in results_by_u.values() if r), secs, stats)
 
 
 # ── Scheduled jobs ─────────────────────────────────────────────────────────────
@@ -1119,7 +1247,7 @@ def eod_status():
         st["running"] = True                 # an EOD holds the cross-process lock in another process (the scheduler's)
         proc["eod_running_elsewhere"] = True
     return jsonify({**st, "jobs": jobs, "fundamentals_saved_today": today_rows, "fmp": fmp_meter.snapshot(),
-                    "process": proc, "job_runs": runs})
+                    "process": proc, "job_runs": runs, "options_skew": _db.wing_status()})
 
 
 @app.route("/api/eod-run", methods=["POST"])
@@ -1539,6 +1667,7 @@ def get_options_skew():
 
 
 def _wing_live_scan(universe: str, tickers: list, params: dict):
+    import wing as W
     key = os.environ.get('TRADIER_API_KEY', '')
     st = WING_LIVE[universe]
     try:
@@ -1549,7 +1678,7 @@ def _wing_live_scan(universe: str, tickers: list, params: dict):
                 break
             rows = _wing_scan_ticker(t, key, params=params, diag=st["diag"])
             with _wing_live_lock:
-                st["results"].extend(rows)
+                st["results"].extend({**r, "expiry_rule": W.EXPIRY_RULE} for r in rows)
                 st["scanned"] += 1
                 st["pairs_by_ticker"][t] = len(rows)
             time.sleep(0.3)
