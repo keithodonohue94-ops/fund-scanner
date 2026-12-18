@@ -109,6 +109,7 @@ AGENT_READ_PATHS = frozenset({
     "/api/political-trades/event-study",     # latest event-study run (results only)
     "/api/insider/event-study",              # latest insider event-study run (results only; insider-scanner #12)
     "/api/options-skew/tracked",             # followed options pairs, DB read only (insider-scanner #139)
+    "/api/options-skew/changes",             # what changed on them, DB read only (insider-scanner #145)
 })
 _AGENT_KEY_MIN_LEN = 16
 
@@ -936,6 +937,16 @@ def _run_wing_eod():
             saved = _db.save_wing_pair_days(trade_day, [t for ts in by_ticker.values() for t in ts], track, W.EXPIRY_RULE)
         except Exception as exc:
             logger.error("_run_wing_eod: followed pairs not saved: %s", exc)
+        else:
+            # what changed tonight on the followed pairs (insider-scanner #145): saved for the test set in advance there
+            try:
+                import wing_changes as WC
+                t_sig = time.monotonic()
+                fired = WC.compute(_db.wing_change_inputs(trade_day))
+                saved["change_signals"] = _db.save_wing_signals(trade_day, fired, WC.RULES_VERSION)
+                saved["change_signals_s"] = round(time.monotonic() - t_sig, 1)
+            except Exception as exc:
+                logger.error("_run_wing_eod: change signals not saved: %s", exc)
     secs = round(time.monotonic() - t0)
     failed = diag.get("calls_failed", 0)
     if failed > 0.1 * max(diag.get("calls", 0), 1):
@@ -1688,6 +1699,31 @@ def get_options_skew_tracked():
         return jsonify({"error": type(exc).__name__}), 500
     resp = jsonify(out)
     resp.headers['Cache-Control'] = 'no-store'      # changes when the EOD stores the evening; read only on tab open / scan
+    return resp
+
+
+@app.route("/api/options-skew/changes")
+def get_options_skew_changes():
+    """
+    GET /api/options-skew/changes[?as_of=YYYY-MM-DD]   (insider-scanner #145; agent-key allowlisted)
+    What changed on the followed pairs on the newest evening ≤ as_of (default: the NY date), every window: wing_changes.compute
+    over db.wing_change_inputs, the same function the EOD saves with. DB reads only; no Tradier or FMP call; nothing written.
+    """
+    import wing_changes as WC
+    try:
+        as_of = date.fromisoformat(request.args["as_of"][:10]) if request.args.get("as_of") else _ny_today()
+    except ValueError:
+        return jsonify({"error": "as_of must be YYYY-MM-DD"}), 400
+    try:
+        inp = _db.wing_change_inputs(min(as_of, _ny_today()))
+        sig = WC.compute(inp)
+    except Exception as exc:
+        logger.exception("options-skew/changes failed")
+        return jsonify({"error": type(exc).__name__}), 500
+    resp = jsonify({"evening": inp.get("evening"), "sessions": inp.get("sessions"), "rules_version": WC.RULES_VERSION,
+                    "tracking_since": (inp.get("rule_since") or {}).get(__import__("wing").EXPIRY_RULE),
+                    "pairs": len(inp.get("pairs") or []), "signals": sig})
+    resp.headers['Cache-Control'] = 'no-store'
     return resp
 
 

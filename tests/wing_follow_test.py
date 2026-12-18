@@ -156,6 +156,10 @@ world.update(AAA=(100.0, {E1: chain(piv=0.46), E2: None}), BBB=(100.0, {E1: chai
 evening(D2)
 assert hist("AAA")[2] == ("2026-12-18", False, "skew_faded") and hist("AAA")[4] == ("2026-12-18", None, "missing_quote"), hist("AAA")
 assert hist("BBB") == [("2026-12-18", True, None)]
+# what changed (insider-scanner #145): saved by the same evening; AAA's first pair narrowed 6 points since Dec 17 and faded
+sd = q("SELECT ticker, win, signal, rules_version FROM wing_signal_days WHERE snapshot_date = '2026-12-18'")
+assert ("AAA", "day", "put_fade") in {(r["ticker"], r["win"], r["signal"]) for r in sd}, sd
+assert '"change_signals": ' in q("SELECT stats FROM wing_runs ORDER BY id DESC LIMIT 1")[0]["stats"]
 world["AAA"] = (100.0, {E1: None, E2: chain()}); world["BBB"] = (100.0, {E1: chain(piv=0.46)})
 evening(D2)
 assert hist("AAA")[2][2] == "skew_faded" and hist("AAA")[4][1] is True, hist("AAA")     # missing never replaces; a late quote does
