@@ -7,15 +7,23 @@ Not a Radar signal: nothing here feeds radar_engine, OPT_SIG / OPT_TAG, the Brie
 Per followed pair and window (day = the evening before, mtd, m3 = 3 months, d1 = since day 1), comparing the evening with
 that window's baseline evening:
   put_build / call_build   IV diff (call − put) moved toward that side by the minimum, on a pair biased that side then and now
-  put_fade / call_fade     a pair biased that side then: its gap narrowed by the minimum and it is still that side (or it
-                           dropped off because the skew faded)
+  put_fade / call_fade     a pair biased that side then: its gap narrowed by the minimum and it is still that side, or it
+                           dropped off because the skew faded (any narrowing)
   flipped                  biased one side then, ≥ 5 points on the other side now
   iv_jump                  put IV and call IV both up ≥ 10 points and ≥ 20%
   pc_rising / pc_falling   put/call ratio by open interest up ≥ 50% / down ≥ 33%
 Minimum IV-diff move: day ≥ 5 points, other windows ≥ 10 points, and always ≥ 25% of the earlier gap.
-Never a signal: ≤ 7 days to expiry, a missing quote, thin volume or OI that evening, a baseline under another expiry rule
+Never a signal: ≤ 7 days to expiry, a missing quote, thin volume or OI that evening or on the baseline, a baseline under another expiry rule
 (the calendar-year scan before Dec 17 2026), legs no longer equidistant by > 5 points unless the same signal fired on an
 equidistant pair of the stock in that window. A report date inside the window is marked (earnings), not excluded.
+
+Test set in advance (posted on #145, Dec 18 2026, before any result): events = saved signals × window, one per (ticker,
+signal, window) within 21 sessions (first firing); entry = first close after the evening; excess vs the sector ETF (SPY
+when none) at 21 and 63 sessions. Expected sign: negative for put_build, call_fade, pc_rising; positive for call_build,
+put_fade, pc_falling; flipped by the side it flipped to; iv_jump no sign. Primary = day window, 63 sessions, calendar-time
+monthly portfolios: supported when ≥ 30 events, mean in the expected direction and |t| ≥ 2, Holm across the 7 directional
+signals. 21 sessions and the other windows are reported, not judged. Events pool only within one RULES_VERSION. Minimums
+change only on how often signals fire (10-evening calibration), never on returns.
 """
 from datetime import date
 
@@ -81,6 +89,8 @@ def _pair_signals(p: dict, window: str, b: dict, evening: str, reports: list) ->
                 out.append("flipped")
             elif (d1 < 0) == (d0 < 0) or "skew_faded" in (now.get("reason") or ""):
                 out.append(side0 + "_fade")
+    elif mv and ("call" if mv > 0 else "put") != side0 and "skew_faded" in (now.get("reason") or "") and (d1 < 0) == (d0 < 0):
+        out.append(side0 + "_fade")                         # dropped off because the skew faded: a fade whatever the size
     dp, dc = round((now["put_iv"] - b["put_iv"]) * 100, 6), round((now["call_iv"] - b["call_iv"]) * 100, 6)
     if dp >= IV_JUMP_PTS and dc >= IV_JUMP_PTS and dp >= round(IV_JUMP_SHARE * b["put_iv"] * 100, 6) and dc >= round(IV_JUMP_SHARE * b["call_iv"] * 100, 6):
         out.append("iv_jump")
@@ -166,6 +176,8 @@ def compute(inp: dict) -> list:
             b = (p.get("base") or {}).get(w)
             if not b or b.get("expiry_rule") != now.get("expiry_rule") or not all(_num(b.get(k)) for k in ("iv_diff", "put_iv", "call_iv")):
                 continue                                    # no baseline, another expiry rule, or no quote then
+            if "thin_volume" in (b.get("reason") or "") or "thin_oi" in (b.get("reason") or ""):
+                continue                                    # thin trading then: never compared either
             fired += _pair_signals(p, w, b, ev, reports.get(p["ticker"], []))
     # uneven legs: kept only when the same signal fired in that window on an equidistant pair of the stock
     even = {(g["ticker"], g["window"], g["signal"]) for g in fired if not g["uneven"]}

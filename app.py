@@ -1705,7 +1705,8 @@ def get_options_skew_tracked():
 @app.route("/api/options-skew/changes")
 def get_options_skew_changes():
     """
-    GET /api/options-skew/changes[?as_of=YYYY-MM-DD]   (insider-scanner #145; agent-key allowlisted)
+    GET /api/options-skew/changes[?as_of=YYYY-MM-DD][&window=day|mtd|m3|d1]   (insider-scanner #145; agent-key allowlisted)
+    window: only that window's signals (counts = every window's).
     What changed on the followed pairs on the newest evening ≤ as_of (default: the NY date), every window: wing_changes.compute
     over db.wing_change_inputs, the same function the EOD saves with. DB reads only; no Tradier or FMP call; nothing written.
     """
@@ -1717,12 +1718,17 @@ def get_options_skew_changes():
     try:
         inp = _db.wing_change_inputs(min(as_of, _ny_today()))
         sig = WC.compute(inp)
+        win = request.args.get("window")
+        counts = {w: sum(1 for g in sig if g["window"] == w) for w in WC.WINDOWS}
+        if win in WC.WINDOWS:
+            sig = [g for g in sig if g["window"] == win]
     except Exception as exc:
         logger.exception("options-skew/changes failed")
         return jsonify({"error": type(exc).__name__}), 500
     resp = jsonify({"evening": inp.get("evening"), "sessions": inp.get("sessions"), "rules_version": WC.RULES_VERSION,
                     "tracking_since": (inp.get("rule_since") or {}).get(__import__("wing").EXPIRY_RULE),
-                    "pairs": len(inp.get("pairs") or []), "signals": sig})
+                    "pairs": len(inp.get("pairs") or []), "counts": counts, "window": win if win in WC.WINDOWS else None,
+                    "signals": sig})
     resp.headers['Cache-Control'] = 'no-store'
     return resp
 

@@ -44,6 +44,10 @@ assert sigs(pair(v(-0.12), v(-0.20))) == S("AAA", "day", "put_fade")            
 assert sigs(pair(v(0.06), v(-0.20))) == S("AAA", "day", "flipped")                      # ≥ 5 points on the other side
 assert sigs(pair(v(0.03), v(-0.20))) == []                                              # crossed, < 5 points, still passing? no fade
 assert sigs(pair(v(0.03, passes=False, reason="skew_faded"), v(-0.20))) == S("AAA", "day", "put_fade")
+assert sigs(pair(v(-0.04, passes=False, reason="skew_faded"), v(-0.08))) == S("AAA", "day", "put_fade")      # dropped off: any narrowing
+assert sigs(pair(v(-0.06), v(-0.08))) == []                                              # 2 points, still passing: nothing
+# a thin baseline is never compared
+assert sigs(pair(v(-0.20, po=3000), {**v(-0.20), "reason": "thin_oi", "passes": False})) == []
 assert sigs(pair(v(0.15), v(0.08))) == S("AAA", "day", "call_build") and sigs(pair(v(0.02), v(0.08))) == S("AAA", "day", "call_fade")
 # month windows need 10 points
 assert sigs(pair(v(-0.28), v(-0.20), w="mtd")) == [] and sigs(pair(v(-0.30), v(-0.20), w="mtd")) == S("AAA", "mtd", "put_build")
@@ -116,12 +120,15 @@ fired = C.compute(inp)
 got = sorted((g["ticker"], g["window"], g["signal"]) for g in fired)
 # AAA: day 1 = Dec 17, so the day and since-day-1 windows are the same evening; OLD's Dec 16 day 1 is under the old rule
 assert got == [("AAA", "d1", "put_build"), ("AAA", "day", "put_build"),        # P/C 2.0 → 2.3: below the minimum
-               ("BBB", "day", "call_fade"), ("OLD", "day", "put_build")], got          # BBB: 8 points < 10 since day 1
+               ("BBB", "d1", "call_fade"), ("BBB", "day", "call_fade"), ("OLD", "day", "put_build")], got   # BBB dropped off: skew faded
 assert all(g["earnings"] == "2026-12-18" for g in fired if g["ticker"] == "AAA")
-assert D.save_wing_signals(date(2026, 12, 18), fired, C.RULES_VERSION) == 4
-assert D.save_wing_signals(date(2026, 12, 18), fired, C.RULES_VERSION) == 4                # re-run: replaced, not doubled
+assert D.save_wing_signals(date(2026, 12, 18), fired, C.RULES_VERSION) == 5
+assert D.save_wing_signals(date(2026, 12, 18), [{**fired[0], "move_pts": 99}], "later") == 1   # re-run: the first run's rows stand
 with D._engine.connect() as c:
-    assert c.execute(D.text("SELECT COUNT(*) FROM wing_signal_days")).scalar() == 4
+    assert c.execute(D.text("SELECT COUNT(*) FROM wing_signal_days")).scalar() == 5
+    row = c.execute(D.text("SELECT rules_version, detail FROM wing_signal_days WHERE pair_id = :p AND win = :w AND signal = :s"),
+                    {"p": fired[0]["pair_id"], "w": fired[0]["window"], "s": fired[0]["signal"]}).first()
+    assert row[0] == C.RULES_VERSION and '"move_pts":99' not in row[1] and "sentence" not in row[1]
 assert D.wing_change_inputs(date(2026, 1, 1))["evening"] is None
 
 cl = A.app.test_client()
@@ -129,8 +136,10 @@ agent = {"Authorization": "Bearer " + "k" * 24}
 assert cl.get("/api/options-skew/changes?as_of=2026-12-18").status_code == 401
 r = cl.get("/api/options-skew/changes?as_of=2026-12-18", headers=agent)
 j = r.get_json()
-assert r.status_code == 200 and j["evening"] == "2026-12-18" and j["tracking_since"] == "2026-12-17" and len(j["signals"]) == 4, j
+assert r.status_code == 200 and j["evening"] == "2026-12-18" and j["tracking_since"] == "2026-12-17" and len(j["signals"]) == 5, j
 assert j["rules_version"] == C.RULES_VERSION and r.headers["Cache-Control"] == "no-store"
+jd = cl.get("/api/options-skew/changes?as_of=2026-12-18&window=day", headers=agent).get_json()
+assert jd["window"] == "day" and len(jd["signals"]) == 3 and jd["counts"] == {"day": 3, "mtd": 0, "m3": 0, "d1": 2}, jd["counts"]
 assert cl.get("/api/options-skew/changes?as_of=x", headers=agent).status_code == 400
 assert cl.post("/api/options-skew/changes", headers=agent).status_code == 403
 print("wing_changes_test: ok", D._engine.dialect.name)

@@ -1054,16 +1054,17 @@ def wing_change_inputs(as_of: date) -> dict:
 
 
 def save_wing_signals(day: date, signals: list, rules_version: str) -> int:
-    """Store an evening's fired change signals (insider-scanner #145). Kept forever; re-running an evening replaces only
-    the same (pair, window, signal) rows of that evening."""
+    """Store an evening's fired change signals (insider-scanner #145). Kept forever: a re-run of the same evening keeps the
+    first run's rows and adds only signals it didn't have (like rate_sensitivity). detail = the values, without the
+    display text (label, sentence), which the code rebuilds. Returns the rows offered."""
     if not signals:
         return 0
     rows = [{"snapshot_date": day, "pair_id": g["pair_id"], "ticker": g["ticker"], "win": g["window"], "signal": g["signal"],
-             "rules_version": rules_version, "detail": json.dumps(g, default=str), "created_at": datetime.utcnow()} for g in signals]
+             "rules_version": rules_version,
+             "detail": json.dumps({k: v for k, v in g.items() if k not in ("label", "sentence")}, default=str, separators=(",", ":")), "created_at": datetime.utcnow()} for g in signals]
     sql = text("INSERT INTO wing_signal_days (snapshot_date, pair_id, ticker, win, signal, rules_version, detail, created_at) "
                "VALUES (:snapshot_date, :pair_id, :ticker, :win, :signal, :rules_version, :detail, :created_at) "
-               "ON CONFLICT (snapshot_date, pair_id, win, signal) DO UPDATE SET rules_version = excluded.rules_version, "
-               "detail = excluded.detail").bindparams(bindparam("snapshot_date", type_=Date), bindparam("created_at", type_=DateTime))
+               "ON CONFLICT (snapshot_date, pair_id, win, signal) DO NOTHING").bindparams(bindparam("snapshot_date", type_=Date), bindparam("created_at", type_=DateTime))
     with _engine.begin() as conn:
         conn.execute(sql, rows)
     return len(rows)
