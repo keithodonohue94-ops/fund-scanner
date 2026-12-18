@@ -46,6 +46,8 @@ assert sigs(pair(v(0.03), v(-0.20))) == []                                      
 assert sigs(pair(v(0.03, passes=False, reason="skew_faded"), v(-0.20))) == S("AAA", "day", "put_fade")
 assert sigs(pair(v(-0.04, passes=False, reason="skew_faded"), v(-0.08))) == S("AAA", "day", "put_fade")      # dropped off: any narrowing
 assert sigs(pair(v(-0.06), v(-0.08))) == []                                              # 2 points, still passing: nothing
+assert sigs(pair(v(-0.039, passes=False, reason="skew_faded"), v(-0.04, passes=False, reason="skew_faded"))) == []   # faded long ago
+assert sigs(pair(v(0.03, passes=False, reason="skew_faded"), v(-0.20, passes=False, reason="unconfirmed"))) == []    # not passing then
 # a thin baseline is never compared
 assert sigs(pair(v(-0.20, po=3000), {**v(-0.20), "reason": "thin_oi", "passes": False})) == []
 assert sigs(pair(v(0.15), v(0.08))) == S("AAA", "day", "call_build") and sigs(pair(v(0.02), v(0.08))) == S("AAA", "day", "call_fade")

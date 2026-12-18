@@ -78,6 +78,8 @@ def _pair_signals(p: dict, window: str, b: dict, evening: str, reports: list) ->
     gap0 = round(abs(d0) * 100, 6)
     big = abs(mv) >= MIN_PTS[window] and abs(mv) >= MIN_SHARE * gap0
     side0 = "put" if d0 < 0 else "call"
+    # dropped off because the skew faded inside this window: it still passed on the baseline evening
+    faded_now = "skew_faded" in (now.get("reason") or "") and b.get("passes") is True
     out = []
     if big:
         toward = "call" if mv > 0 else "put"
@@ -87,9 +89,9 @@ def _pair_signals(p: dict, window: str, b: dict, evening: str, reports: list) ->
         else:
             if (d1 * 100 if side0 == "put" else -d1 * 100) >= FLIP_PTS:
                 out.append("flipped")
-            elif (d1 < 0) == (d0 < 0) or "skew_faded" in (now.get("reason") or ""):
+            elif (d1 < 0) == (d0 < 0) or faded_now:
                 out.append(side0 + "_fade")
-    elif mv and ("call" if mv > 0 else "put") != side0 and "skew_faded" in (now.get("reason") or "") and (d1 < 0) == (d0 < 0):
+    elif mv and ("call" if mv > 0 else "put") != side0 and faded_now and (d1 < 0) == (d0 < 0):
         out.append(side0 + "_fade")                         # dropped off because the skew faded: a fade whatever the size
     dp, dc = round((now["put_iv"] - b["put_iv"]) * 100, 6), round((now["call_iv"] - b["call_iv"]) * 100, 6)
     if dp >= IV_JUMP_PTS and dc >= IV_JUMP_PTS and dp >= round(IV_JUMP_SHARE * b["put_iv"] * 100, 6) and dc >= round(IV_JUMP_SHARE * b["call_iv"] * 100, 6):
