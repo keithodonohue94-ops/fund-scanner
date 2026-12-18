@@ -417,6 +417,27 @@ class WingPairDay(Base):
     __table_args__ = (Index("ix_wing_pair_day_date", "snapshot_date"),)
 
 
+class WingSignalDay(Base):
+    """An evening's fired options change signal on a followed pair (insider-scanner #145; wing_changes). Kept forever, so
+    the test set in advance on #145 can be run against forward returns."""
+    __tablename__ = "wing_signal_days"
+
+    id            = Column(Integer, primary_key=True)
+    snapshot_date = Column(Date, nullable=False)
+    pair_id       = Column(Integer, nullable=False)
+    ticker        = Column(String(20), nullable=False)
+    win           = Column(String(10), nullable=False)     # window: day | mtd | m3 | d1
+    signal        = Column(String(30), nullable=False)
+    rules_version = Column(String(20), nullable=False)
+    detail        = Column(Text)                           # JSON: then / now values, move, leg, earnings mark, sentence
+    created_at    = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("snapshot_date", "pair_id", "win", "signal", name="uq_wing_signal_day"),
+        Index("ix_wing_signal_day_date", "snapshot_date"),
+    )
+
+
 class WingRun(Base):
     """Size and runtime of each evening options scan (insider-scanner #138)."""
     __tablename__ = "wing_runs"
@@ -954,6 +975,101 @@ SESSION_DAYS = 200        # look-back for evenings: baselines need ≤ ~3 months
 STREAK_MAX = 140          # evenings a streak is counted back (≈ 6.5 months)
 
 
+def _d(v):
+    return v if isinstance(v, date) and not isinstance(v, datetime) else date.fromisoformat(str(v)[:10])
+
+
+def _wing_sessions(conn, as_of: date) -> list:
+    """Evenings with followed-pair rows ≤ as_of (last SESSION_DAYS), oldest first: one index lookup each (a loose index
+    scan; the table is kept forever). The EOD stores none on a market holiday, so a holiday's repeated scan never counts."""
+    return sorted({_d(r[0]) for r in conn.execute(text(
+        "WITH RECURSIVE t(d) AS (SELECT MAX(snapshot_date) FROM wing_pair_days WHERE snapshot_date <= :a "
+        "UNION ALL SELECT (SELECT MAX(w.snapshot_date) FROM wing_pair_days w WHERE w.snapshot_date < t.d AND w.snapshot_date > :lo) "
+        "FROM t WHERE t.d IS NOT NULL) SELECT d FROM t WHERE d IS NOT NULL").bindparams(
+            bindparam("a", type_=Date), bindparam("lo", type_=Date)), {"a": as_of, "lo": as_of - timedelta(days=SESSION_DAYS)})})
+
+
+_CHANGE_COLS = ("spot", "put_iv", "call_iv", "iv_diff", "put_volume", "call_volume", "put_oi", "call_oi", "pcr", "passes",
+                "reason", "expiry_rule")
+
+
+def wing_change_inputs(as_of: date) -> dict:
+    """
+    What wing_changes.compute needs for the evening `as_of` (insider-scanner #145), DB reads only: the evening = the newest
+    followed evening ≤ as_of; baselines day (the evening before), mtd (≤ previous month's last day), m3 (≤ same date 3 months
+    back) and d1 (the pair's day 1). Per pair alive that evening: its row on the evening and on each baseline (every
+    stored column incl. expiry_rule), evenings stored so far. Plus report dates (earnings_surprises + report_calendar)
+    of those tickers from the earliest baseline on, and the first evening on each expiry rule.
+    """
+    with _engine.connect() as conn:
+        sess = _wing_sessions(conn, as_of)
+        if not sess:
+            return {"evening": None, "pairs": [], "sessions": {}, "reports": {}, "rule_since": {}}
+        ev = sess[-1]
+        before = lambda lim: max((s for s in sess if s <= lim), default=None)
+        sessions = {"day": max((s for s in sess if s < ev), default=None), "mtd": before(ev.replace(day=1) - timedelta(days=1)),
+                    "m3": before(_months_back(ev, 3))}
+        pairs = {r.id: {**dict(r._mapping), "first_date": _d(r.first_date)} for r in conn.execute(text(
+            "SELECT p.id, p.ticker, p.expiry, p.put_strike, p.call_strike, p.side, p.first_date FROM wing_pairs p "
+            "WHERE p.expiry > :ds AND p.first_date <= :e AND EXISTS (SELECT 1 FROM wing_pair_days d WHERE d.pair_id = p.id "
+            "AND d.snapshot_date = :e)").bindparams(bindparam("e", type_=Date)), {"ds": ev.isoformat(), "e": ev})}
+        want = sorted({d for d in [ev, *sessions.values()] if d})
+        got = defaultdict(dict)
+        for r in conn.execute(text(
+                "SELECT d.pair_id, d.snapshot_date, " + ", ".join("d." + c for c in _CHANGE_COLS) + " "
+                "FROM wing_pair_days d JOIN wing_pairs p ON p.id = d.pair_id "
+                "WHERE p.expiry > :ds AND p.first_date <= :e AND (d.snapshot_date IN :want OR d.snapshot_date = p.first_date)"
+        ).bindparams(bindparam("e", type_=Date), bindparam("want", expanding=True, type_=Date)),
+                {"ds": ev.isoformat(), "e": ev, "want": want}):
+            if r.pair_id in pairs:
+                got[r.pair_id][_d(r.snapshot_date)] = {c: (_tri(getattr(r, c)) if c == "passes" else getattr(r, c)) for c in _CHANGE_COLS}
+        counts = {r[0]: r[1] for r in conn.execute(text(
+            "SELECT d.pair_id, COUNT(*) FROM wing_pair_days d JOIN wing_pairs p ON p.id = d.pair_id "
+            "WHERE p.expiry > :ds AND p.first_date <= :e AND d.snapshot_date <= :e GROUP BY d.pair_id").bindparams(
+                bindparam("e", type_=Date)), {"ds": ev.isoformat(), "e": ev})}
+        out_pairs = []
+        for pid, p in pairs.items():
+            have = got.get(pid, {})
+            base = {w: ({**have[d], "date": d.isoformat()} if d and d >= p["first_date"] and d in have else None)
+                    for w, d in sessions.items()}
+            fd = p["first_date"]
+            base["d1"] = {**have[fd], "date": fd.isoformat()} if fd in have and fd < ev else None
+            out_pairs.append({**p, "first_date": fd.isoformat(), "expiry": str(p["expiry"])[:10], "now": have.get(ev),
+                              "base": base, "evenings": counts.get(pid, 0)})
+        lo = min([d for d in sessions.values() if d] + [_d(p["first_date"]) for p in out_pairs] + [ev])
+        tks = sorted({p["ticker"] for p in out_pairs})
+        reports = defaultdict(set)
+        if tks:
+            for q in ("SELECT ticker, announced_date FROM earnings_surprises WHERE ticker IN :t AND announced_date > :lo "
+                      "AND announced_date <= :hi",
+                      "SELECT ticker, report_date FROM report_calendar WHERE ticker IN :t AND report_date > :lo AND report_date <= :hi"):
+                for r in conn.execute(text(q).bindparams(bindparam("t", expanding=True)),
+                                      {"t": tks, "lo": lo.isoformat(), "hi": ev.isoformat()}):
+                    if r[1]:
+                        reports[r[0]].add(str(r[1])[:10])
+        rule_since = {str(r[0]): _d(r[1]).isoformat() for r in conn.execute(text(
+            "SELECT expiry_rule, MIN(snapshot_date) FROM wing_pair_days WHERE expiry_rule IS NOT NULL GROUP BY expiry_rule"))}
+        return {"evening": ev.isoformat(), "pairs": out_pairs, "reports": {k: sorted(v) for k, v in reports.items()},
+                "sessions": {k: v.isoformat() if v else None for k, v in sessions.items()}, "rule_since": rule_since}
+
+
+def save_wing_signals(day: date, signals: list, rules_version: str) -> int:
+    """Store an evening's fired change signals (insider-scanner #145). Kept forever: a re-run of the same evening keeps the
+    first run's rows and adds only signals it didn't have (like rate_sensitivity). detail = the values, without the
+    display text (label, sentence), which the code rebuilds. Returns the rows offered."""
+    if not signals:
+        return 0
+    rows = [{"snapshot_date": day, "pair_id": g["pair_id"], "ticker": g["ticker"], "win": g["window"], "signal": g["signal"],
+             "rules_version": rules_version,
+             "detail": json.dumps({k: v for k, v in g.items() if k not in ("label", "sentence")}, default=str, separators=(",", ":")), "created_at": datetime.utcnow()} for g in signals]
+    sql = text("INSERT INTO wing_signal_days (snapshot_date, pair_id, ticker, win, signal, rules_version, detail, created_at) "
+               "VALUES (:snapshot_date, :pair_id, :ticker, :win, :signal, :rules_version, :detail, :created_at) "
+               "ON CONFLICT (snapshot_date, pair_id, win, signal) DO NOTHING").bindparams(bindparam("snapshot_date", type_=Date), bindparam("created_at", type_=DateTime))
+    with _engine.begin() as conn:
+        conn.execute(sql, rows)
+    return len(rows)
+
+
 def wing_tracked(as_of: date, ticker: str = None, stored: bool = False) -> dict:
     """
     Followed pairs as of an evening (insider-scanner #139 section 2), for the Options Skew tab. DB reads only.
@@ -977,11 +1093,7 @@ def wing_tracked(as_of: date, ticker: str = None, stored: bool = False) -> dict:
     with _engine.connect() as conn:
         # evenings with followed-pair rows, newest first, one index lookup each (a loose index scan: the table is kept forever).
         # The EOD stores none on a market holiday, so a holiday's repeated scan is never an evening here.
-        sess = sorted({d_(r[0]) for r in conn.execute(text(
-            "WITH RECURSIVE t(d) AS (SELECT MAX(snapshot_date) FROM wing_pair_days WHERE snapshot_date <= :a "
-            "UNION ALL SELECT (SELECT MAX(w.snapshot_date) FROM wing_pair_days w WHERE w.snapshot_date < t.d AND w.snapshot_date > :lo) "
-            "FROM t WHERE t.d IS NOT NULL) SELECT d FROM t WHERE d IS NOT NULL").bindparams(
-                bindparam("a", type_=Date), bindparam("lo", type_=Date)), {"a": as_of, "lo": as_of - timedelta(days=SESSION_DAYS)})})
+        sess = _wing_sessions(conn, as_of)
         latest = sess[-1] if sess else None
         if stored and latest and latest < as_of:
             as_of = latest      # a stored view dated a holiday: its rows repeat the last evening, so measure from that evening

@@ -41,6 +41,9 @@ migrations.
   agent-key allowlisted; DB read only; `no-store`; evenings = `wing_pair_days` dates, so holidays don't count): sessions latest / prev / mtd / m3, per open pair day 1,
   last stored evening and baselines, per-stock streaks; `ticker=` adds every stored evening of that ticker's pairs, to
   check figures by hand. Test: `tests/wing_tracked_test.py`.
+  What changed (#145): `wing_changes.compute(db.wing_change_inputs(day))` after `save_wing_pair_days` in the options EOD
+  step → `db.save_wing_signals` → `wing_signal_days` (kept forever; `stats.change_signals`); same function behind
+  `GET /api/options-skew/changes` (agent-key allowlisted, DB read, no-store). Test: `tests/wing_changes_test.py`.
 - `calendar` Sunday 18:00: earnings calendar refresh.
 - Event-study run threads (insider-scanner #120, Dec 14 2026): `pol_event_study.start` and `insider_event_study.start`
   run their thread through `job_runs.tracked`: `event_study_run` (2026 political), `event_study_full_run` (#84),
