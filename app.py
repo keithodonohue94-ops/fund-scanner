@@ -1670,7 +1670,8 @@ def get_options_skew():
 @app.route("/api/options-skew/tracked")
 def get_options_skew_tracked():
     """
-    GET /api/options-skew/tracked?as_of=YYYY-MM-DD[&ticker=X]   (insider-scanner #139 section 2; agent-key allowlisted)
+    GET /api/options-skew/tracked?as_of=YYYY-MM-DD[&stored=1][&ticker=X]   (insider-scanner #139 section 2; agent-key allowlisted)
+    stored=1: as_of is a stored evening scan's date (a holiday's repeat is measured from the last evening).
     Followed pairs as of that evening (default: the NY date): day 1, the latest stored evening, baselines for the day / MTD /
     3-month change and per-stock streaks (db.wing_tracked). One batched DB read; no Tradier or FMP call; nothing written.
     """
@@ -1681,12 +1682,12 @@ def get_options_skew_tracked():
     as_of = min(as_of, _ny_today())
     tk = (request.args.get("ticker") or "").strip().upper()[:20] or None
     try:
-        out = _db.wing_tracked(as_of, tk)
+        out = _db.wing_tracked(as_of, tk, stored=request.args.get("stored") == "1")
     except Exception as exc:
         logger.exception("options-skew/tracked failed")
         return jsonify({"error": type(exc).__name__}), 500
     resp = jsonify(out)
-    resp.headers['Cache-Control'] = 'private, max-age=300'
+    resp.headers['Cache-Control'] = 'no-store'      # changes when the EOD stores the evening; read only on tab open / scan
     return resp
 
 

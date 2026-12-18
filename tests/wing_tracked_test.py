@@ -98,6 +98,13 @@ assert "CCC" not in {p["ticker"] for p in D.wing_tracked(date(2026, 12, 24))["pa
 e = D.wing_tracked(date(2026, 9, 1))
 assert e["pairs"] == [] and e["sessions"]["latest"] is None
 
+# ── a market holiday: the scan is saved under its date but no followed rows; it is not an evening ──
+D.save_wing_snapshot("u1", [pair("AAA", EXP, 80.0, 120.0, 0.06)], date(2026, 12, 8), "dte183")   # stand-in holiday (Tue)
+h = D.wing_tracked(date(2026, 12, 8), stored=True)
+assert h["as_of"] == "2026-12-07" and h["sessions"]["prev"] == "2026-12-04" and h["sessions"]["latest"] == "2026-12-07", h["sessions"]
+assert D.wing_tracked(date(2026, 12, 8))["sessions"]["prev"] == "2026-12-07"                 # live view that day: unchanged
+assert D.wing_tracked(date(2026, 12, 8))["streaks"]["AAA"] == {"call": {"evenings": 1, "since": "2026-12-07"}}
+
 # ── streaks: consecutive evening scans with a qualifying pair on that side ──
 st = t["streaks"]
 assert st["AAA"] == {"call": {"evenings": 1, "since": "2026-12-07"}}, st                    # flipped: put streak ended
@@ -116,7 +123,7 @@ agent = {"Authorization": "Bearer " + "k" * 24}
 assert cl.get("/api/options-skew/tracked?as_of=2026-12-07").status_code == 401
 r = cl.get("/api/options-skew/tracked?as_of=2026-12-07&ticker=aaa", headers=agent)
 assert r.status_code == 200 and r.get_json()["sessions"]["latest"] == "2026-12-07", r.get_json()
-assert "no-store" not in r.headers["Cache-Control"] and "private" in r.headers["Cache-Control"]
+assert r.headers["Cache-Control"] == "no-store"
 assert any("days" in p for p in r.get_json()["pairs"])
 assert cl.get("/api/options-skew/tracked?as_of=nope", headers=agent).status_code == 400
 assert cl.post("/api/options-skew/tracked", headers=agent).status_code == 403
