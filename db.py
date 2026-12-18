@@ -937,6 +937,121 @@ def save_wing_pair_days(day: date, followed: list, values: dict, expiry_rule: st
             "followed_missing": missing, "followed_new": new}
 
 
+def _months_back(d: date, n: int) -> date:
+    """Same day n months earlier (clamped to the month's last day: May 31 - 3 months = Feb 28)."""
+    y, m = divmod(d.year * 12 + d.month - 1 - n, 12)
+    m += 1
+    nxt = date(y + (m == 12), m % 12 + 1, 1)
+    return date(y, m, min(d.day, (nxt - timedelta(days=1)).day))
+
+
+def _streak_evening(d: date) -> bool:
+    """An evening scan date: weekdays only, and not Thanksgiving's repeat of Nov 25 (as in seed_wing_pairs)."""
+    return d.weekday() < 5 and d != date(2026, 11, 26)
+
+
+def _tri(v):
+    """True / False / None from a stored boolean (SQLite gives 1 / 0 through a text query)."""
+    return None if v is None else bool(v)
+
+
+def wing_tracked(as_of: date, ticker: str = None) -> dict:
+    """
+    Followed pairs as of an evening (insider-scanner #139 section 2), for the Options Skew tab. DB reads only.
+    as_of = the date of what the tab shows: last evening's date for the stored view, the NY date for a live scan.
+    Sessions (= evenings with followed-pair rows, ≤ as_of):
+      latest  newest evening ≤ as_of            (the stored row behind a stored view; "last evening" for a live one)
+      prev    newest evening <  as_of            (baseline of the day change)
+      mtd     newest evening ≤ the previous month's last day
+      m3      newest evening ≤ the same date 3 months earlier
+    Per pair alive that evening (expiry > as_of, first_date ≤ as_of): day 1 values, the latest row (passes / reason) and the
+    IV diff at each baseline. A baseline before the pair's day 1, or an evening with no row for it, is null (never 0).
+    streaks: per ticker and side, consecutive evenings up to `latest` with ≥ 1 qualifying pair on that side, from the
+    evening scans in wing_snapshot (expired pairs count too).
+    ticker: also each of that ticker's pairs' every stored evening (`days`), to check the figures by hand.
+    """
+    def d_(v):
+        return v if isinstance(v, date) and not isinstance(v, datetime) else date.fromisoformat(str(v)[:10])
+    keep = ("spot", "put_iv", "call_iv", "iv_diff", "put_volume", "call_volume", "put_oi", "call_oi", "pcr")
+    with _engine.connect() as conn:
+        sess = sorted({d_(r[0]) for r in conn.execute(text(
+            "SELECT DISTINCT snapshot_date FROM wing_pair_days WHERE snapshot_date <= :a").bindparams(bindparam("a", type_=Date)),
+            {"a": as_of})})
+        latest = sess[-1] if sess else None
+        before = lambda lim: max((s for s in sess if s <= lim), default=None)
+        prev = max((s for s in sess if s < as_of), default=None)
+        mtd = before(as_of.replace(day=1) - timedelta(days=1))
+        m3 = before(_months_back(as_of, 3))
+        out = {"as_of": as_of.isoformat(), "sessions": {k: v.isoformat() if v else None for k, v in
+                                                        (("latest", latest), ("prev", prev), ("mtd", mtd), ("m3", m3))},
+               "pairs": [], "streaks": {}}
+        if not latest:
+            return out
+        pairs = {r.id: dict(r._mapping) for r in conn.execute(text(
+            "SELECT id, ticker, expiry, put_strike, call_strike, side, first_date FROM wing_pairs "
+            "WHERE expiry > :ds AND first_date <= :a").bindparams(bindparam("a", type_=Date)),
+            {"ds": as_of.isoformat(), "a": as_of})}
+        want = sorted({d for d in (latest, prev, mtd, m3) if d})
+        rows = conn.execute(text(
+            "SELECT d.pair_id, d.snapshot_date, d.passes, d.reason, " + ", ".join("d." + k for k in keep) + " "
+            "FROM wing_pair_days d JOIN wing_pairs p ON p.id = d.pair_id "
+            "WHERE p.expiry > :ds AND p.first_date <= :a AND (d.snapshot_date IN :want OR d.snapshot_date = p.first_date)"
+        ).bindparams(bindparam("a", type_=Date), bindparam("want", expanding=True, type_=Date)),
+            {"ds": as_of.isoformat(), "a": as_of, "want": want})
+        got = defaultdict(dict)
+        for r in rows:
+            got[r.pair_id][d_(r.snapshot_date)] = r
+        for pid, p in pairs.items():
+            fd = d_(p["first_date"])
+            have = got.get(pid, {})
+            vals = lambda r: {k: getattr(r, k) for k in keep} if r is not None else None
+            base = {}
+            for k, d in (("prev", prev), ("mtd", mtd), ("m3", m3)):
+                r = have.get(d) if d and d >= fd else None
+                base[k] = r.iv_diff if r is not None else None
+            last = have.get(latest)
+            out["pairs"].append({
+                "id": pid, "ticker": p["ticker"], "expiry": str(p["expiry"])[:10], "put_strike": p["put_strike"],
+                "call_strike": p["call_strike"], "side": p["side"], "first_date": fd.isoformat(),
+                "day1": vals(have.get(fd)), "base": base,
+                "last": None if last is None else {**vals(last), "date": latest.isoformat(), "passes": _tri(last.passes),
+                                                   "reason": last.reason}})
+        # streaks from the evening scans themselves (every qualifying pair, expired ones included)
+        evenings = sorted({d_(r[0]) for r in conn.execute(text(
+            "SELECT DISTINCT snapshot_date FROM wing_snapshot WHERE snapshot_date <= :l AND snapshot_date > :s").bindparams(
+                bindparam("l", type_=Date), bindparam("s", type_=Date)), {"l": latest, "s": latest - timedelta(days=400)})
+            if _streak_evening(d_(r[0]))})
+        lit = defaultdict(set)
+        for r in conn.execute(text(
+                "SELECT DISTINCT snapshot_date, ticker, bias FROM wing_snapshot WHERE snapshot_date <= :l AND snapshot_date > :s "
+                "AND bias IN ('put','call')").bindparams(bindparam("l", type_=Date), bindparam("s", type_=Date)),
+                {"l": latest, "s": latest - timedelta(days=400)}):
+            lit[(r.ticker, r.bias)].add(d_(r.snapshot_date))
+        if evenings and evenings[-1] == latest:
+            for (tk, side), ds in lit.items():
+                n = 0
+                for e in reversed(evenings):
+                    if e not in ds:
+                        break
+                    n += 1
+                if n:
+                    out["streaks"].setdefault(tk, {})[side] = {"evenings": n, "since": evenings[-n].isoformat()}
+        if ticker:
+            ids = [pid for pid, p in pairs.items() if p["ticker"] == ticker.upper()]
+            days = defaultdict(list)
+            if ids:
+                for r in conn.execute(text(
+                        "SELECT pair_id, snapshot_date, passes, reason, " + ", ".join(keep) + " FROM wing_pair_days "
+                        "WHERE pair_id IN :ids AND snapshot_date <= :a ORDER BY snapshot_date").bindparams(
+                            bindparam("ids", expanding=True), bindparam("a", type_=Date)), {"ids": ids, "a": as_of}):
+                    days[r.pair_id].append({"date": d_(r.snapshot_date).isoformat(), "passes": _tri(r.passes), "reason": r.reason,
+                                            **{k: getattr(r, k) for k in keep}})
+            for p in out["pairs"]:
+                if p["id"] in days:
+                    p["days"] = days[p["id"]]
+        return out
+
+
 def save_wing_run(day: date, started: datetime, seconds: int, expiry_rule: str, stats: dict):
     session = _Session()
     try:

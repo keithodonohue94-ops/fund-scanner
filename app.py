@@ -108,6 +108,7 @@ AGENT_READ_PATHS = frozenset({
     "/api/eod-status",                       # nightly job status
     "/api/political-trades/event-study",     # latest event-study run (results only)
     "/api/insider/event-study",              # latest insider event-study run (results only; insider-scanner #12)
+    "/api/options-skew/tracked",             # followed options pairs, DB read only (insider-scanner #139)
 })
 _AGENT_KEY_MIN_LEN = 16
 
@@ -1663,6 +1664,29 @@ def get_options_skew():
             source = "nightly + live (" + ", ".join(done) + ")"
     resp = jsonify({"results": rows, "universe": universe, "count": len(rows), "bias": bias, "source": source})
     resp.headers['Cache-Control'] = 'no-store' if live else 'public, max-age=3600'
+    return resp
+
+
+@app.route("/api/options-skew/tracked")
+def get_options_skew_tracked():
+    """
+    GET /api/options-skew/tracked?as_of=YYYY-MM-DD[&ticker=X]   (insider-scanner #139 section 2; agent-key allowlisted)
+    Followed pairs as of that evening (default: the NY date): day 1, the latest stored evening, baselines for the day / MTD /
+    3-month change and per-stock streaks (db.wing_tracked). One batched DB read; no Tradier or FMP call; nothing written.
+    """
+    try:
+        as_of = date.fromisoformat((request.args.get("as_of") or "")[:10]) if request.args.get("as_of") else _ny_today()
+    except ValueError:
+        return jsonify({"error": "as_of must be YYYY-MM-DD"}), 400
+    as_of = min(as_of, _ny_today())
+    tk = (request.args.get("ticker") or "").strip().upper()[:20] or None
+    try:
+        out = _db.wing_tracked(as_of, tk)
+    except Exception as exc:
+        logger.exception("options-skew/tracked failed")
+        return jsonify({"error": type(exc).__name__}), 500
+    resp = jsonify(out)
+    resp.headers['Cache-Control'] = 'private, max-age=300'
     return resp
 
 
