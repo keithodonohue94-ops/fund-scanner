@@ -37,6 +37,10 @@ migrations.
   universe; `passes` NULL = no quote, never a drop-off; nothing on market holidays; live scans never start one; never
   deleted. `GET /api/eod-status` → `options_skew` (runs, per evening pairs / stocks / stocks meeting `put_skew`).
   Test: `tests/wing_follow_test.py` (SQLite, or Postgres with `TEST_PG_URL`).
+  Read for the tab (#139 section 2): `GET /api/options-skew/tracked?as_of=YYYY-MM-DD[&stored=1][&ticker=X]` (`db.wing_tracked`;
+  agent-key allowlisted; DB read only; `no-store`; evenings = `wing_pair_days` dates, so holidays don't count): sessions latest / prev / mtd / m3, per open pair day 1,
+  last stored evening and baselines, per-stock streaks; `ticker=` adds every stored evening of that ticker's pairs, to
+  check figures by hand. Test: `tests/wing_tracked_test.py`.
 - `calendar` Sunday 18:00: earnings calendar refresh.
 - Event-study run threads (insider-scanner #120, Dec 14 2026): `pol_event_study.start` and `insider_event_study.start`
   run their thread through `job_runs.tracked`: `event_study_run` (2026 political), `event_study_full_run` (#84),
