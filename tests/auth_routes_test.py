@@ -63,6 +63,21 @@ for rule in A.app.url_map.iter_rules():
         assert code == 403, f"agent key: {m} {path} -> {code}"
         n403 += 1
 assert c.get("/api/__no_such_route__", headers=agent).status_code == 403
+# /api/earnings with the agent key (insider-scanner #159 item 6): DB rows only, never a live FMP call, never CDN-cached
+_fetch = A._fetch_earnings_surprises
+def _no_fmp(*a, **k):
+    raise AssertionError("agent key made a live FMP earnings call")
+A._fetch_earnings_surprises = _no_fmp
+for q in ("", "?tickers=ZZZQ,ZZZR", "?universe=all"):
+    r = c.get("/api/earnings" + q, headers=agent)
+    assert r.status_code == 200 and r.headers["Cache-Control"] == "no-store" and r.get_json()["agent_read"] is True, (q, r.status_code)
+A._fetch_earnings_surprises = _fetch
+with A.app.test_request_context(headers=agent):
+    assert A._agent_only() is True
+with A.app.test_request_context(headers=ok):
+    assert A._agent_only() is False
+with A.app.test_request_context():
+    assert A._agent_only() is False
 r = c.get("/api/eod-status", headers=ok)                                               # login token unaffected
 assert r.status_code == 200 and "today" in r.get_json()["fmp"] and "_t0" not in r.get_json(), r.get_json()
 os.environ.pop("AGENT_READ_KEY", None)
