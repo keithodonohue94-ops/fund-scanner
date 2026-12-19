@@ -110,6 +110,14 @@ AGENT_READ_PATHS = frozenset({
     "/api/insider/event-study",              # latest insider event-study run (results only; insider-scanner #12)
     "/api/options-skew/tracked",             # followed options pairs, DB read only (insider-scanner #139)
     "/api/options-skew/changes",             # what changed on them, DB read only (insider-scanner #145)
+    # What the screens open on, so agents can judge real layouts (insider-scanner #159 item 6; stored data only):
+    "/api/options-skew",                     # last nightly scan (+ today's finished live scans, in memory)
+    "/api/fundamentals",                     # Margins & Multiples: stored snapshot
+    "/api/earnings",                         # Earnings Tracker: with the agent key DB rows only, never a live FMP call
+    "/api/political-trades",                 # stored disclosures
+    "/api/political-trades/years",
+    "/api/political-trades/months",
+    "/api/poll",                             # the in-memory result of the last tab scan (never starts one)
 })
 _AGENT_KEY_MIN_LEN = 16
 
@@ -121,6 +129,15 @@ def _agent_read_key() -> str:
 def _is_agent_key(tok: str) -> bool:
     key = _agent_read_key()
     return len(key) >= _AGENT_KEY_MIN_LEN and hmac.compare_digest(tok.encode(), key.encode())
+
+
+def _agent_only() -> bool:
+    """The caller holds the read-only agent key, not Keith's login token: routes that could call FMP serve stored data."""
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return False
+    tok = auth[7:]
+    return not hmac.compare_digest(tok.encode(), _VALID_TOKEN.encode()) and _is_agent_key(tok)
 
 
 @app.before_request
@@ -1516,6 +1533,12 @@ def get_earnings():
 
     # 1. Read actuals from DB
     results = _db.get_earnings_db(tickers)
+    if _agent_only():
+        # Agent key (insider-scanner #159 item 6): the stored rows only, no live FMP fill or upcoming refresh;
+        # never cached by the CDN, so Keith's view is never replaced by this DB-only answer
+        resp = jsonify({"results": results, "count": len(results), "agent_read": True})
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
 
     # 2. Live fallback for tickers with zero DB rows
     missing = [t for t in tickers if not results.get(t)][:EARN_LIVE_MAX]
