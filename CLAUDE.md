@@ -83,7 +83,8 @@ migrations.
 - Read-only agent key (`AGENT_READ_KEY`, insider-scanner #33): GET only on `AGENT_READ_PATHS`; anything else with it -> 403.
   For the screens (insider-scanner #159 item 6, Dec 19 2026) it also reads `/api/options-skew`, `/api/fundamentals`,
   `/api/earnings` (with the agent key: DB rows only, no live FMP fill or upcoming refresh, `no-store`; `_agent_only()`),
-  `/api/political-trades` (+ `/years`, `/months`) and `/api/poll`. Not `/api/political-trades/leaderboard`: it reads SPY
+  `/api/political-trades` (+ `/years`, `/months`; `legislators.clean_rows` may read the public congress-legislators file
+  from GitHub once a day per worker, as a browser open does) and `/api/poll`. Not `/api/political-trades/leaderboard`: it reads SPY
   closes from FMP.
   How agents use it: insider-scanner `CLAUDE.md` → "How agents read results".
 - Options-skew rules must match `tests/wing_reference_worker.js` in insider-scanner (`tests/wing_parity.py` there).
