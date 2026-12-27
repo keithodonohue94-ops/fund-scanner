@@ -1756,6 +1756,45 @@ def get_options_skew_changes():
     return resp
 
 
+LIVE_CHANGE_MAX_ROWS = 20000
+LIVE_CHANGE_MAX_BYTES = 8 * 1024 * 1024
+
+
+@app.route("/api/options-skew/changes/live", methods=["POST"])
+def post_options_skew_changes_live():
+    """
+    POST /api/options-skew/changes/live {rows: [...live scan rows], window?}   (insider-scanner #145 slice 2; login only)
+    What changed on the followed pairs if the finished live scan in `rows` were tonight's evening: wing_changes.compute over
+    db.wing_change_inputs(NY date, live=rows). The browser sends the rows (fund-scanner has more than one worker, so the
+    scan's memory may sit in another process). Provisional: DB reads only, nothing stored, no Tradier or FMP call.
+    """
+    import wing_changes as WC
+    import wing as W
+    if (request.content_length or 0) > LIVE_CHANGE_MAX_BYTES:
+        return jsonify({"error": "too large"}), 413
+    body = request.get_json(silent=True) or {}
+    rows = body.get("rows")
+    if not isinstance(rows, list):
+        return jsonify({"error": "rows must be a list"}), 400
+    rows = [r for r in rows[:LIVE_CHANGE_MAX_ROWS] if isinstance(r, dict)]
+    try:
+        inp = _db.wing_change_inputs(_ny_today(), live=rows)
+        sig = WC.compute(inp)
+        win = body.get("window")
+        counts = {w: sum(1 for g in sig if g["window"] == w) for w in WC.WINDOWS}
+        if win in WC.WINDOWS:
+            sig = [g for g in sig if g["window"] == win]
+    except Exception as exc:
+        logger.exception("options-skew/changes/live failed")
+        return jsonify({"error": type(exc).__name__}), 500
+    resp = jsonify({"evening": inp.get("evening"), "live": True, "note": inp.get("live_note"), "sessions": inp.get("sessions"),
+                    "rules_version": WC.RULES_VERSION, "tracking_since": (inp.get("rule_since") or {}).get(W.EXPIRY_RULE),
+                    "pairs": len(inp.get("pairs") or []), "matched": sum(1 for p in inp.get("pairs") or [] if p.get("now")),
+                    "rows": len(rows), "truncated": len(body.get("rows")) > LIVE_CHANGE_MAX_ROWS, "counts": counts, "window": win if win in WC.WINDOWS else None, "signals": sig})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
 def _wing_live_scan(universe: str, tickers: list, params: dict):
     import wing as W
     key = os.environ.get('TRADIER_API_KEY', '')

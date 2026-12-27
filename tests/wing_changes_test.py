@@ -144,4 +144,40 @@ jd = cl.get("/api/options-skew/changes?as_of=2026-12-18&window=day", headers=age
 assert jd["window"] == "day" and len(jd["signals"]) == 3 and jd["counts"] == {"day": 3, "mtd": 0, "m3": 0, "d1": 2}, jd["counts"]
 assert cl.get("/api/options-skew/changes?as_of=x", headers=agent).status_code == 400
 assert cl.post("/api/options-skew/changes", headers=agent).status_code == 403
+
+# ── live overlay (#145 slice 2): a finished live scan compared as a provisional evening, nothing stored ──
+live = [{**snap("AAA", X, 80.0, 120.0, -0.42, piv=0.75, po=2300), "expiry_rule": "dte183"},
+        {**snap("ZZZ", X, 80.0, 120.0, -0.30), "expiry_rule": "dte183"}]                 # not a followed pair: ignored
+li = D.wing_change_inputs(date(2026, 12, 19), live=live)
+assert li["evening"] == "2026-12-19" and li["sessions"]["day"] == "2026-12-18", li["sessions"]
+pa = {p["ticker"]: p for p in li["pairs"]}
+assert pa["AAA"]["now"]["iv_diff"] == -0.42 and pa["AAA"]["now"]["passes"] is True and pa["BBB"]["now"] is None, pa
+lf = sorted((g["ticker"], g["window"], g["signal"]) for g in C.compute(li))
+assert ("AAA", "day", "put_build") in lf and not any(t == "BBB" for t, _, _ in lf), lf      # BBB not returned: not judged
+assert D.wing_change_inputs(date(2026, 12, 18), live=live)["live_note"] == "evening stored"     # tonight already stored
+flip = D.wing_change_inputs(date(2026, 12, 19), live=[{**snap("AAA", X, 80.0, 120.0, 0.08), "expiry_rule": "dte183"}])
+assert next(p for p in flip["pairs"] if p["ticker"] == "AAA")["now"]["passes"] is False
+assert ("AAA", "day", "flipped") in {(g["ticker"], g["window"], g["signal"]) for g in C.compute(flip)}
+# a live scan with lowered minimums is still judged at the evening's rules: thin trading is never a signal
+thin = D.wing_change_inputs(date(2026, 12, 19), live=[{**snap("AAA", X, 80.0, 120.0, -0.42), "put_volume": 20, "expiry_rule": "dte183"}])
+tn = next(p for p in thin["pairs"] if p["ticker"] == "AAA")["now"]
+assert tn["passes"] is False and "thin_volume" in tn["reason"] and not [g for g in C.compute(thin) if g["ticker"] == "AAA"], tn
+small = D.wing_change_inputs(date(2026, 12, 19), live=[{**snap("AAA", X, 80.0, 120.0, -0.03), "expiry_rule": "dte183"}])
+assert "skew_faded" in next(p for p in small["pairs"] if p["ticker"] == "AAA")["now"]["reason"]
+with D._engine.connect() as c:
+    assert c.execute(D.text("SELECT COUNT(*) FROM wing_signal_days")).scalar() == 5                # nothing stored
+_ny = A._ny_today
+A._ny_today = lambda: date(2026, 12, 19)
+try:
+    login = {"Authorization": "Bearer " + A._VALID_TOKEN}
+    r = cl.post("/api/options-skew/changes/live", json={"rows": live, "window": "day"}, headers=login)
+    j = r.get_json()
+    assert r.status_code == 200 and j["live"] and j["evening"] == "2026-12-19" and j["matched"] == 1 and j["rows"] == 2, j
+    assert ("AAA", "put_build") in {(g["ticker"], g["signal"]) for g in j["signals"]} and r.headers["Cache-Control"] == "no-store"
+    assert all(g["window"] == "day" for g in j["signals"])
+    assert cl.post("/api/options-skew/changes/live", json={"rows": "x"}, headers=login).status_code == 400
+    assert cl.post("/api/options-skew/changes/live", json={"rows": live}, headers=agent).status_code == 403   # agent key: GET only
+    assert cl.post("/api/options-skew/changes/live", json={"rows": live}).status_code == 401
+finally:
+    A._ny_today = _ny
 print("wing_changes_test: ok", D._engine.dialect.name)
