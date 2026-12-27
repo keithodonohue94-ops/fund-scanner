@@ -993,8 +993,18 @@ _CHANGE_COLS = ("spot", "put_iv", "call_iv", "iv_diff", "put_volume", "call_volu
                 "reason", "expiry_rule")
 
 
-def wing_change_inputs(as_of: date) -> dict:
+def _live_key(ticker, expiry, put_strike, call_strike):
+    return (str(ticker or "").upper(), str(expiry or "")[:10], round(float(put_strike or 0), 4), round(float(call_strike or 0), 4))
+
+
+def wing_change_inputs(as_of: date, live: list = None) -> dict:
     """
+    live (insider-scanner #145 slice 2): rows of a finished live scan (wing.scan_chain rows), compared as a provisional
+    evening `as_of` (the NY date, after the newest stored evening): a followed pair the live scan returned again by its
+    exact strikes gets those values as `now` (passes = the scan kept it on its day-1 side); the day window's baseline = the
+    newest stored evening, mtd / m3 counted back from as_of. A pair the live scan didn't return gets no `now` (not judged:
+    a live scan keeps only passing pairs, so absence isn't a fade). Nothing is stored.
+
     What wing_changes.compute needs for the evening `as_of` (insider-scanner #145), DB reads only: the evening = the newest
     followed evening ≤ as_of; baselines day (the evening before), mtd (≤ previous month's last day), m3 (≤ same date 3 months
     back) and d1 (the pair's day 1). Per pair alive that evening: its row on the evening and on each baseline (every
@@ -1005,14 +1015,21 @@ def wing_change_inputs(as_of: date) -> dict:
         sess = _wing_sessions(conn, as_of)
         if not sess:
             return {"evening": None, "pairs": [], "sessions": {}, "reports": {}, "rule_since": {}}
-        ev = sess[-1]
+        ev = sess[-1]                                  # newest stored evening: the pairs alive on it
         before = lambda lim: max((s for s in sess if s <= lim), default=None)
-        sessions = {"day": max((s for s in sess if s < ev), default=None), "mtd": before(ev.replace(day=1) - timedelta(days=1)),
-                    "m3": before(_months_back(ev, 3))}
+        if live is not None:
+            if as_of <= ev:
+                return {"evening": None, "pairs": [], "sessions": {}, "reports": {}, "rule_since": {}, "live_note": "evening stored"}
+            cur = as_of                                # the live scan's day: every stored evening is before it
+            sessions = {"day": ev, "mtd": before(cur.replace(day=1) - timedelta(days=1)), "m3": before(_months_back(cur, 3))}
+        else:
+            cur = ev
+            sessions = {"day": max((s for s in sess if s < ev), default=None), "mtd": before(ev.replace(day=1) - timedelta(days=1)),
+                        "m3": before(_months_back(ev, 3))}
         pairs = {r.id: {**dict(r._mapping), "first_date": _d(r.first_date)} for r in conn.execute(text(
             "SELECT p.id, p.ticker, p.expiry, p.put_strike, p.call_strike, p.side, p.first_date FROM wing_pairs p "
             "WHERE p.expiry > :ds AND p.first_date <= :e AND EXISTS (SELECT 1 FROM wing_pair_days d WHERE d.pair_id = p.id "
-            "AND d.snapshot_date = :e)").bindparams(bindparam("e", type_=Date)), {"ds": ev.isoformat(), "e": ev})}
+            "AND d.snapshot_date = :e)").bindparams(bindparam("e", type_=Date)), {"ds": cur.isoformat(), "e": ev})}
         want = sorted({d for d in [ev, *sessions.values()] if d})
         got = defaultdict(dict)
         for r in conn.execute(text(
@@ -1027,16 +1044,33 @@ def wing_change_inputs(as_of: date) -> dict:
             "SELECT d.pair_id, COUNT(*) FROM wing_pair_days d JOIN wing_pairs p ON p.id = d.pair_id "
             "WHERE p.expiry > :ds AND p.first_date <= :e AND d.snapshot_date <= :e GROUP BY d.pair_id").bindparams(
                 bindparam("e", type_=Date)), {"ds": ev.isoformat(), "e": ev})}
+        lv = {}
+        if live is not None:
+            import wing as _W
+            for r in live:
+                try:
+                    k = _live_key(r.get("ticker"), r.get("expiry"), r.get("put_strike"), r.get("call_strike"))
+                except (TypeError, ValueError, AttributeError):
+                    continue
+                lv[k] = r
         out_pairs = []
         for pid, p in pairs.items():
             have = got.get(pid, {})
             base = {w: ({**have[d], "date": d.isoformat()} if d and d >= p["first_date"] and d in have else None)
                     for w, d in sessions.items()}
             fd = p["first_date"]
-            base["d1"] = {**have[fd], "date": fd.isoformat()} if fd in have and fd < ev else None
-            out_pairs.append({**p, "first_date": fd.isoformat(), "expiry": str(p["expiry"])[:10], "now": have.get(ev),
-                              "base": base, "evenings": counts.get(pid, 0)})
-        lo = min([d for d in sessions.values() if d] + [_d(p["first_date"]) for p in out_pairs] + [ev])
+            base["d1"] = {**have[fd], "date": fd.isoformat()} if fd in have and fd < cur else None
+            now = have.get(ev)
+            if live is not None:
+                m = lv.get(_live_key(p["ticker"], p["expiry"], p["put_strike"], p["call_strike"]))
+                now = None
+                if m:                                  # the scan kept it: it passes on its day-1 side, else it flipped
+                    ok = m.get("bias") == p.get("side")
+                    now = {**{c: m.get(c) for c in _CHANGE_COLS if c not in ("passes", "reason", "expiry_rule")},
+                           "passes": ok, "reason": None if ok else "flipped", "expiry_rule": m.get("expiry_rule") or _W.EXPIRY_RULE}
+            out_pairs.append({**p, "first_date": fd.isoformat(), "expiry": str(p["expiry"])[:10], "now": now,
+                              "base": base, "evenings": counts.get(pid, 0) + (1 if live is not None and now else 0)})
+        lo = min([d for d in sessions.values() if d] + [_d(p["first_date"]) for p in out_pairs] + [cur])
         tks = sorted({p["ticker"] for p in out_pairs})
         reports = defaultdict(set)
         if tks:
@@ -1044,12 +1078,12 @@ def wing_change_inputs(as_of: date) -> dict:
                       "AND announced_date <= :hi",
                       "SELECT ticker, report_date FROM report_calendar WHERE ticker IN :t AND report_date > :lo AND report_date <= :hi"):
                 for r in conn.execute(text(q).bindparams(bindparam("t", expanding=True)),
-                                      {"t": tks, "lo": lo.isoformat(), "hi": ev.isoformat()}):
+                                      {"t": tks, "lo": lo.isoformat(), "hi": cur.isoformat()}):
                     if r[1]:
                         reports[r[0]].add(str(r[1])[:10])
         rule_since = {str(r[0]): _d(r[1]).isoformat() for r in conn.execute(text(
             "SELECT expiry_rule, MIN(snapshot_date) FROM wing_pair_days WHERE expiry_rule IS NOT NULL GROUP BY expiry_rule"))}
-        return {"evening": ev.isoformat(), "pairs": out_pairs, "reports": {k: sorted(v) for k, v in reports.items()},
+        return {"evening": cur.isoformat(), "pairs": out_pairs, "reports": {k: sorted(v) for k, v in reports.items()},
                 "sessions": {k: v.isoformat() if v else None for k, v in sessions.items()}, "rule_since": rule_since}
 
 
