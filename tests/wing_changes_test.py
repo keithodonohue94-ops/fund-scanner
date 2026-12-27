@@ -158,6 +158,12 @@ assert D.wing_change_inputs(date(2026, 12, 18), live=live)["live_note"] == "even
 flip = D.wing_change_inputs(date(2026, 12, 19), live=[{**snap("AAA", X, 80.0, 120.0, 0.08), "expiry_rule": "dte183"}])
 assert next(p for p in flip["pairs"] if p["ticker"] == "AAA")["now"]["passes"] is False
 assert ("AAA", "day", "flipped") in {(g["ticker"], g["window"], g["signal"]) for g in C.compute(flip)}
+# a live scan with lowered minimums is still judged at the evening's rules: thin trading is never a signal
+thin = D.wing_change_inputs(date(2026, 12, 19), live=[{**snap("AAA", X, 80.0, 120.0, -0.42), "put_volume": 20, "expiry_rule": "dte183"}])
+tn = next(p for p in thin["pairs"] if p["ticker"] == "AAA")["now"]
+assert tn["passes"] is False and "thin_volume" in tn["reason"] and not [g for g in C.compute(thin) if g["ticker"] == "AAA"], tn
+small = D.wing_change_inputs(date(2026, 12, 19), live=[{**snap("AAA", X, 80.0, 120.0, -0.03), "expiry_rule": "dte183"}])
+assert "skew_faded" in next(p for p in small["pairs"] if p["ticker"] == "AAA")["now"]["reason"]
 with D._engine.connect() as c:
     assert c.execute(D.text("SELECT COUNT(*) FROM wing_signal_days")).scalar() == 5                # nothing stored
 _ny = A._ny_today

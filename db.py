@@ -1064,10 +1064,23 @@ def wing_change_inputs(as_of: date, live: list = None) -> dict:
             if live is not None:
                 m = lv.get(_live_key(p["ticker"], p["expiry"], p["put_strike"], p["call_strike"]))
                 now = None
-                if m:                                  # the scan kept it: it passes on its day-1 side, else it flipped
-                    ok = m.get("bias") == p.get("side")
+                if m:                                  # judged at the evening's default rules, whatever the live scan's minimums
                     now = {**{c: m.get(c) for c in _CHANGE_COLS if c not in ("passes", "reason", "expiry_rule")},
-                           "passes": ok, "reason": None if ok else "flipped", "expiry_rule": m.get("expiry_rule") or _W.EXPIRY_RULE}
+                           "expiry_rule": m.get("expiry_rule") or _W.EXPIRY_RULE}
+                    why = []
+                    try:
+                        dflt = _W.DEFAULTS
+                        if min(float(now.get("put_volume") or 0), float(now.get("call_volume") or 0)) < dflt["min_vol"]:
+                            why.append("thin_volume")
+                        if min(float(now.get("put_oi") or 0), float(now.get("call_oi") or 0)) < dflt["min_oi"]:
+                            why.append("thin_oi")
+                        if abs(float(now.get("iv_diff") or 0)) < dflt["min_iv_diff"] / 100:
+                            why.append("skew_faded")
+                    except (TypeError, ValueError):
+                        why.append("missing_quote")
+                    if m.get("bias") != p.get("side"):
+                        why.append("flipped")
+                    now.update(passes=None if "missing_quote" in why else not why, reason=",".join(why) or None)
             out_pairs.append({**p, "first_date": fd.isoformat(), "expiry": str(p["expiry"])[:10], "now": now,
                               "base": base, "evenings": counts.get(pid, 0) + (1 if live is not None and now else 0)})
         lo = min([d for d in sessions.values() if d] + [_d(p["first_date"]) for p in out_pairs] + [cur])
