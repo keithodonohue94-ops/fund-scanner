@@ -6,8 +6,9 @@ The EOD stores FMP's consensus target every evening (`fundamentals_snapshot.avg_
 - 5 sessions = the 6th newest distinct snapshot date (sessions = evenings stored); the past target must be on or within 4
   days before it. 90 / 180 / 270 days = calendar days; the past target must be on or within 10 days before the date.
   Nothing that far back (history starts ~Sep 2026, so 180 / 270 fill in from ~Mar / ~Jun 2027) = no figure.
-- Splits: a stored target isn't split-adjusted. A change of 30% or more is checked against the stored daily prices: a
-  day-over-day price jump above 1.8x or below 0.55x inside the window = no figure (`split`), as the scorecards treat a split.
+- Splits: a stored target isn't split-adjusted. A change of 15% or more is checked against the stored daily prices: a
+  day-over-day price jump above 1.24x or below 0.81x inside the window that the target's own change matches (target ratio
+  within 8% of the jump: 2:1, 3:2, 4:3, 5:4 …) = no figure (`split`). A real move with an unrelated target change stays.
 - Coverage changes (one analyst added or dropped) move an average: shown on hover, never corrected.
 Display and context only: no signal, gate or rule reads it (charter: weight only after a test set in advance).
 
@@ -25,8 +26,10 @@ log = logging.getLogger(__name__)
 
 HORIZONS = (("5d", None), ("90d", 90), ("180d", 180), ("270d", 270))
 TOL_DAYS = {"5d": 4, "90d": 10, "180d": 10, "270d": 10}
-SPLIT_CHECK_PCT = 30          # a change this large is checked for a split in the stored prices
-SPLIT_UP, SPLIT_DOWN = 1.8, 0.55
+SPLIT_CHECK_PCT = 15          # a change this large is checked for a split in the stored prices
+SPLIT_UP, SPLIT_DOWN = 1.24, 0.81
+SPLIT_MATCH = 0.08            # target ratio within 8% of the price jump = the split explains the change
+CACHE_KEYS = 3
 
 _lock = threading.Lock()
 _cache: dict = {}             # {latest date iso: {ticker: {"pt_chg": {...}, "pt_hist": {...}}}}
@@ -47,7 +50,7 @@ def _targets_on_or_before(conn, lo: date, hi: date) -> dict:
         JOIN (SELECT ticker, MAX(snapshot_date) AS d FROM fundamentals_snapshot
               WHERE avg_pt > 0 AND snapshot_date >= :lo AND snapshot_date <= :hi GROUP BY ticker) m
           ON f.ticker = m.ticker AND f.snapshot_date = m.d
-        WHERE f.avg_pt > 0
+        WHERE f.avg_pt > 0 AND f.snapshot_date >= :lo AND f.snapshot_date <= :hi
         GROUP BY f.ticker, f.snapshot_date"""), {"lo": lo, "hi": hi}).fetchall()
     return {r[0]: (_d(r[1]), float(r[2]), float(r[3]) if r[3] else None) for r in rows}
 
@@ -60,7 +63,7 @@ def _sessions(conn, latest: date, n: int = 6) -> list:
 
 
 def _jumps(conn, tickers: list, lo: date, hi: date) -> dict:
-    """{ticker: [dates of a day-over-day stored price jump > SPLIT_UP or < SPLIT_DOWN]} for a few tickers."""
+    """{ticker: [(date, ratio) of a day-over-day stored price jump > SPLIT_UP or < SPLIT_DOWN]} for a few tickers."""
     if not tickers:
         return {}
     q = text("""SELECT ticker, snapshot_date, MIN(price) FROM fundamentals_snapshot
@@ -71,7 +74,7 @@ def _jumps(conn, tickers: list, lo: date, hi: date) -> dict:
         p = float(p)
         a = prev.get(t)
         if a and (p / a > SPLIT_UP or p / a < SPLIT_DOWN):
-            out.setdefault(t, []).append(_d(d))
+            out.setdefault(t, []).append((_d(d), p / a))
         prev[t] = p
     return out
 
@@ -110,25 +113,36 @@ def compute(conn, latest: date) -> dict:
             x = out[t]
             for h in list(x["pt_chg"]):
                 since = _d((x["pt_hist"].get(h) or [None])[0])
-                if x["pt_chg"][h] is not None and since and any(since < d <= latest for d in ds):
+                tr = 1 + (x["pt_chg"][h] or 0) / 100
+                if x["pt_chg"][h] is not None and since and any(since < d <= latest and abs(tr / j - 1) <= SPLIT_MATCH for d, j in ds):
                     x["pt_chg"][h] = None
                     x.setdefault("pt_split", []).append(h)
     return out
 
 
+def _stamp(conn, latest: date):
+    """(rows, sum of targets) stored on `latest` (the unique index leads with snapshot_date): changes while the EOD is still
+    saving universes or re-fetching reporters, so a partial evening never sticks in the cache."""
+    r = conn.execute(text("SELECT COUNT(*), SUM(avg_pt) FROM fundamentals_snapshot WHERE snapshot_date = :d AND avg_pt > 0"),
+                     {"d": latest}).fetchone()
+    return (int(r[0] or 0), round(float(r[1] or 0), 2))
+
+
 def changes(engine, latest) -> dict:
-    """compute() for `latest`, once per process (cached; the previous evening's entry is dropped)."""
+    """compute() for `latest`, once per process per state of that evening (cached; the last CACHE_KEYS kept, so universes
+    whose newest evenings differ don't recompute in turn)."""
     latest = _d(latest)
     if not latest:
         return {}
-    key = latest.isoformat()
     with _lock:
-        if key in _cache:
-            return _cache[key]
         with engine.connect() as conn:
+            key = (latest.isoformat(), _stamp(conn, latest))
+            if key in _cache:
+                return _cache[key]
             res = compute(conn, latest)
-        _cache.clear()
         _cache[key] = res
+        while len(_cache) > CACHE_KEYS:
+            _cache.pop(next(iter(_cache)))
         return res
 
 

@@ -83,7 +83,7 @@ migrations.
 
 ## Target revisions (insider-scanner #260, Dec 30 2026)
 `target_history.py`: `GET /api/fundamentals` rows of the newest evening carry `pt_chg` {5d, 90d, 180d, 270d: %}, `pt_hist` (the dated past
-targets), `pt_now` (and `pt_split` when a stored price jump > 1.8x / < 0.55x falls inside a window of a ≥ 30% change): the stored
+targets), `pt_now` (and `pt_split` when a stored price jump > 1.24x / < 0.81x inside the window matches a ≥ 15% change within 8%: a split): the stored
 `avg_pt` now ÷ the stored target closest to and on or before that date (5 sessions = the 6th newest snapshot date, within 4 days;
 calendar horizons within 10 days) − 1. DB reads only, once per process per latest snapshot date (in-memory cache); never raises.
 Display only. Test: `tests/target_history_test.py`.

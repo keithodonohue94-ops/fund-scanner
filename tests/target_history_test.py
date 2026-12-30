@@ -24,6 +24,8 @@ for d in days:
     if age <= 60:
         rows.append((d, "sp500", "NEW", 10.0, 12.0))                   # history only 60 days deep
     rows.append((d, "sp500", "CUT", 100.0, 70.0 if age < 3 else 100.0))   # target cut 30%, price steady: not a split
+    rows.append((d, "sp500", "TQ", 60.0 if age < 20 else 90.0, 80.0 if age < 20 else 120.0))   # 3:2 split 20 days ago
+    rows.append((d, "sp500", "DROP", 70.0 if age < 10 else 100.0, 80.0 if age < 10 else 100.0))   # a real 30% fall, target cut 20%: kept
 with eng.begin() as c:
     c.execute(text("INSERT INTO fundamentals_snapshot VALUES (:d, :u, :t, :p, :pt)"),
               [{"d": d, "u": u, "t": t, "p": p, "pt": pt} for d, u, t, p, pt in rows])
@@ -36,7 +38,15 @@ assert date.fromisoformat(up["pt_hist"]["90d"][0]) <= L - timedelta(days=90)    
 assert res["NEW"]["pt_chg"]["90d"] is None and res["NEW"]["pt_chg"]["5d"] == 0.0   # no stored target that far back
 spl = res["SPL"]
 assert spl["pt_chg"]["90d"] is None and "90d" in spl["pt_split"] and spl["pt_chg"]["5d"] == 0.0, spl
+assert res["TQ"]["pt_chg"]["90d"] is None and "90d" in res["TQ"]["pt_split"], res["TQ"]
+assert res["DROP"]["pt_chg"]["90d"] == -20.0 and "pt_split" not in res["DROP"], res["DROP"]
 assert res["CUT"]["pt_chg"]["5d"] == -30.0 and "pt_split" not in res["CUT"], res["CUT"]
+# a later save the same evening (another universe, a re-fetched target) recomputes; the same state is served from the cache
+with eng.begin() as c:
+    c.execute(text("INSERT INTO fundamentals_snapshot VALUES (:d, 'sp500', 'LATE', 5.0, 6.0)"), {"d": L})
+    c.execute(text("INSERT INTO fundamentals_snapshot VALUES (:d, 'sp500', 'LATE', 5.0, 5.0)"), {"d": L - timedelta(days=91)})
+assert TH.changes(eng, L)["LATE"]["pt_chg"]["90d"] == 20.0
+assert TH.changes(eng, L) is TH.changes(eng, L) and len(TH._cache) <= TH.CACHE_KEYS
 # attach: only the newest evening's rows; a failing engine leaves the rows untouched
 out = TH.attach([{"ticker": "UP", "date": "2026-12-29"}, {"ticker": "UP", "date": "2026-12-28"}], eng)
 assert "pt_chg" in out[0] and "pt_chg" not in out[1]
