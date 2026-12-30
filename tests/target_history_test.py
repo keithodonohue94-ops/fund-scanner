@@ -1,0 +1,47 @@
+"""insider-scanner #260: stored-target changes over 5 sessions / 90 / 180 / 270 days. Offline (temp SQLite):
+python tests/target_history_test.py"""
+import os
+import sys
+import tempfile
+from datetime import date, timedelta
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+from sqlalchemy import create_engine, text  # noqa: E402
+import target_history as TH  # noqa: E402
+
+eng = create_engine("sqlite:///" + os.path.join(tempfile.mkdtemp(), "t.db"))
+with eng.begin() as c:
+    c.execute(text("CREATE TABLE fundamentals_snapshot (snapshot_date DATE, universe TEXT, ticker TEXT, price REAL, avg_pt REAL)"))
+L = date(2026, 12, 29)
+days = [L - timedelta(days=i) for i in range(0, 300) if (L - timedelta(days=i)).weekday() < 5]   # weekday evenings
+rows = []
+for d in days:
+    age = (L - d).days
+    for u in ("sp500", "all"):                                      # the same ticker in two universes: deduped
+        rows.append((d, u, "UP", 100.0, 100.0 + (0 if age > 100 else 10)))   # target +10 from ~100 days ago
+    rows.append((d, "sp500", "SPL", 50.0 if age < 30 else 100.0, 60.0 if age < 30 else 120.0))   # 2:1 split 30 days ago
+    if age <= 60:
+        rows.append((d, "sp500", "NEW", 10.0, 12.0))                   # history only 60 days deep
+    rows.append((d, "sp500", "CUT", 100.0, 70.0 if age < 3 else 100.0))   # target cut 30%, price steady: not a split
+with eng.begin() as c:
+    c.execute(text("INSERT INTO fundamentals_snapshot VALUES (:d, :u, :t, :p, :pt)"),
+              [{"d": d, "u": u, "t": t, "p": p, "pt": pt} for d, u, t, p, pt in rows])
+res = TH.changes(eng, L)
+up = res["UP"]
+assert up["pt_chg"]["5d"] == 0.0 and up["pt_chg"]["90d"] == 0.0 and up["pt_chg"]["180d"] == 10.0 and up["pt_chg"]["270d"] == 10.0, up
+assert up["pt_now"] == ["2026-12-29", 110.0] and up["pt_hist"]["180d"][1] == 100.0
+assert date.fromisoformat(up["pt_hist"]["5d"][0]) == days[5]                    # the 6th newest evening
+assert date.fromisoformat(up["pt_hist"]["90d"][0]) <= L - timedelta(days=90)    # on or before the date
+assert res["NEW"]["pt_chg"]["90d"] is None and res["NEW"]["pt_chg"]["5d"] == 0.0   # no stored target that far back
+spl = res["SPL"]
+assert spl["pt_chg"]["90d"] is None and "90d" in spl["pt_split"] and spl["pt_chg"]["5d"] == 0.0, spl
+assert res["CUT"]["pt_chg"]["5d"] == -30.0 and "pt_split" not in res["CUT"], res["CUT"]
+# attach: only the newest evening's rows; a failing engine leaves the rows untouched
+out = TH.attach([{"ticker": "UP", "date": "2026-12-29"}, {"ticker": "UP", "date": "2026-12-28"}], eng)
+assert "pt_chg" in out[0] and "pt_chg" not in out[1]
+TH._cache.clear()
+assert TH.attach([{"ticker": "UP", "date": "2026-12-29"}], None) == [{"ticker": "UP", "date": "2026-12-29"}]
+src = open(os.path.join(ROOT, "app.py"), encoding="utf-8").read()
+assert "target_history.attach(rows, _db._engine)" in src
+print("target_history_test: ok")

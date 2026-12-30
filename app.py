@@ -1613,6 +1613,8 @@ def get_iv_history():
 def get_fundamentals():
     universe = request.args.get("universe", "portfolio")
     rows = _db.get_fundamentals_snapshot(universe)
+    import target_history                                   # insider-scanner #260: stored-target changes (DB reads, cached)
+    rows = target_history.attach(rows, _db._engine)
     resp = jsonify({"results": rows, "universe": universe, "count": len(rows)})
     resp.headers['Cache-Control'] = 'public, max-age=86400'
     return resp
