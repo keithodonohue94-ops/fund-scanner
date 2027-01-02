@@ -86,7 +86,8 @@ migrations.
 targets), `pt_now` (and `pt_split` when a stored price jump > 1.24x / < 0.81x inside the window matches a ≥ 15% change within 8%: a split): the stored
 `avg_pt` now ÷ the stored target closest to and on or before that date (5 sessions = the 6th newest snapshot date, within 4 days;
 calendar horizons within 10 days) − 1. DB reads only, once per process per latest snapshot date (in-memory cache); never raises.
-Display only. Test: `tests/target_history_test.py`.
+Slice 2 (Jan 2 2027): `pt_n` {month, quarter, year, date} = targets published, from insider-scanner's `price_target_summary` (newest row ≤ 7 days
+before the evening; Brief names only; own connection, read ≤ every 10 min per process, a missing table = none). Display only. Test: `tests/target_history_test.py`.
 
 ## Rules that bite here
 - Every `/api/` route needs the Osprey login token except `PUBLIC_PATHS` (`tests/auth_routes_test.py` enforces it).

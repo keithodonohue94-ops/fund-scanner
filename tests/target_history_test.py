@@ -54,4 +54,24 @@ TH._cache.clear()
 assert TH.attach([{"ticker": "UP", "date": "2026-12-29"}], None) == [{"ticker": "UP", "date": "2026-12-29"}]
 src = open(os.path.join(ROOT, "app.py"), encoding="utf-8").read()
 assert "target_history.attach(rows, _db._engine)" in src
+# slice 2: published-target counts from price_target_summary (Brief names only); no table = no counts, never raises
+TH._counts.clear()
+assert TH.counts(eng, L) == {}
+with eng.begin() as c:
+    c.execute(text("""CREATE TABLE price_target_summary (ticker TEXT, snap_date TEXT, last_month_n INTEGER,
+        last_month_avg REAL, last_quarter_n INTEGER, last_quarter_avg REAL, last_year_n INTEGER, last_year_avg REAL,
+        all_time_n INTEGER, all_time_avg REAL, fetched_at TEXT)"""))
+    for t, d, m, q, y in (("UP", "2026-12-24", 1, 4, 9), ("UP", "2026-12-28", 2, 5, 11), ("CUT", "2026-12-15", 3, 3, 3),
+                          ("NEW", "2026-12-30", 7, 7, 7)):
+        c.execute(text("INSERT INTO price_target_summary (ticker, snap_date, last_month_n, last_quarter_n, last_year_n) "
+                       "VALUES (:t, :d, :m, :q, :y)"), {"t": t, "d": d, "m": m, "q": q, "y": y})
+assert TH.counts(eng, L) == {}                                          # the empty answer is cached for COUNT_TTL_S
+TH._counts.clear()
+n = TH.counts(eng, L)
+assert n == {"UP": {"month": 2, "quarter": 5, "year": 11, "date": "2026-12-28"}}, n   # newest ≤ the evening, ≤ 7 days old
+out = TH.attach([{"ticker": "UP", "date": "2026-12-29"}, {"ticker": "CUT", "date": "2026-12-29"},
+                 {"ticker": "UP", "date": "2026-12-28"}], eng)
+assert out[0]["pt_n"]["quarter"] == 5 and "pt_n" not in out[1] and "pt_n" not in out[2], out
+TH._counts.clear()
+assert TH.counts(None, L) == {}
 print("target_history_test: ok")
