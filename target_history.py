@@ -12,6 +12,13 @@ The EOD stores FMP's consensus target every evening (`fundamentals_snapshot.avg_
 - Coverage changes (one analyst added or dropped) move an average: shown on hover, never corrected.
 Display and context only: no signal, gate or rule reads it (charter: weight only after a test set in advance).
 
+Published-target counts (slice 2, Jan 2 2027): FMP's consensus gives no analyst count. insider-scanner's `target_summary` job
+stores FMP `price-target-summary` (targets published in the last month / quarter / year) each weekday evening for the names
+the Brief judges only (`price_target_summary`, shared DB). `attach` adds `pt_n` = {"month", "quarter", "year", "date"} from
+a ticker's newest stored row on or before the evening and ≤ COUNT_MAX_AGE_DAYS older; other names get none. A count of
+published targets, not of analysts covering the name. Read at most every COUNT_TTL_S per process; a missing table or a
+failed read = no counts (never raises).
+
 Computed once per process per latest snapshot date for every ticker (one read per horizon + one dates read), cached in
 memory; `attach(rows)` puts `pt_chg` = {"5d": %, "90d": %, ...} and `pt_hist` = {"5d": [date, target], ...} on the rows of
 that evening. Never raises: a failed read leaves the rows as they were (WARNING).
@@ -30,9 +37,12 @@ SPLIT_CHECK_PCT = 15          # a change this large is checked for a split in th
 SPLIT_UP, SPLIT_DOWN = 1.24, 0.81
 SPLIT_MATCH = 0.08            # target ratio within 8% of the price jump = the split explains the change
 CACHE_KEYS = 3
+COUNT_MAX_AGE_DAYS = 7
+COUNT_TTL_S = 600
 
 _lock = threading.Lock()
 _cache: dict = {}             # {latest date iso: {ticker: {"pt_chg": {...}, "pt_hist": {...}}}}
+_counts: dict = {}            # {latest date iso: (monotonic time read, {ticker: pt_n})}
 
 
 def _d(v):
@@ -146,8 +156,46 @@ def changes(engine, latest) -> dict:
         return res
 
 
+def _int(v):
+    try:
+        return int(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def counts(engine, latest) -> dict:
+    """{ticker: {"month", "quarter", "year", "date"}} from price_target_summary's newest row per ticker in
+    [latest − COUNT_MAX_AGE_DAYS, latest]; cached COUNT_TTL_S per latest date. {} when the table isn't there."""
+    import time
+    latest = _d(latest)
+    if not latest:
+        return {}
+    key = latest.isoformat()
+    hit = _counts.get(key)
+    if hit and time.monotonic() - hit[0] < COUNT_TTL_S:
+        return hit[1]
+    out = {}
+    try:
+        with engine.connect() as conn:            # its own connection: a failed read can't abort another transaction
+            rows = conn.execute(text("""SELECT ticker, snap_date, last_month_n, last_quarter_n, last_year_n
+                                        FROM price_target_summary WHERE snap_date <= :hi AND snap_date >= :lo"""),
+                                {"hi": key, "lo": (latest - timedelta(days=COUNT_MAX_AGE_DAYS)).isoformat()}).fetchall()
+        for t, d, m, q, y in rows:
+            d = str(d)[:10]
+            if t not in out or d > out[t]["date"]:
+                out[t] = {"month": _int(m), "quarter": _int(q), "year": _int(y), "date": d}
+    except Exception as e:
+        log.info("target_history: no published-target counts (%s)", type(e).__name__)
+        out = {}
+    _counts[key] = (time.monotonic(), out)
+    while len(_counts) > CACHE_KEYS:                  # universes whose newest evenings differ don't re-read in turn
+        _counts.pop(next(iter(_counts)), None)
+    return out
+
+
 def attach(rows: list, engine) -> list:
-    """Adds pt_chg / pt_hist / pt_now (and pt_split) to the rows of the newest evening among them. Never raises."""
+    """Adds pt_chg / pt_hist / pt_now (and pt_split), and pt_n where a count is stored, to the rows of the newest evening
+    among them. Never raises."""
     try:
         ds = [r.get("date") for r in rows if r.get("date")]
         if not ds:
@@ -160,4 +208,15 @@ def attach(rows: list, engine) -> list:
                 r.update(x)
     except Exception:
         log.warning("target_history: changes unavailable", exc_info=True)
+    try:
+        ds = [r.get("date") for r in rows if r.get("date")]
+        if ds:
+            latest = max(ds)
+            n = counts(engine, latest)
+            for r in rows:
+                c = n.get(r.get("ticker")) if r.get("date") == latest else None
+                if c:
+                    r["pt_n"] = c
+    except Exception:
+        log.warning("target_history: counts unavailable", exc_info=True)
     return rows
